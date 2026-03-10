@@ -60,6 +60,7 @@ nisaba/
 - [Architecture](docs/architecture.md) — Components, tech stack, data flow, deployment
 - [Design Principles](docs/design-principles.md) — Philosophy, constraints, decision log
 - [Roadmap](docs/roadmap.md) — MVP scope, future work
+- [Supported Workflows](docs/supported-workflows/README.md) — Target workflows extracted from real use cases
 - [Desktop troubleshooting](docs/desktop-troubleshooting.md) — Port 1420, WebView2, dev tips
 
 ## License
