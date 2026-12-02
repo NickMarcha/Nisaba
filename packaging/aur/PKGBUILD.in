@@ -12,7 +12,7 @@ depends=('webkit2gtk-4.1' 'gtk3' 'cairo' 'gdk-pixbuf2' 'glib2' 'hicolor-icon-the
 provides=('nisaba')
 conflicts=('nisaba')
 options=('!strip' '!debug')
-source=("Nisaba_${pkgver}_amd64.deb::https://github.com/NickMarcha/Nisaba/releases/download/v${pkgver}/Nisaba_${pkgver}_amd64.deb")
+source=("nisaba-${pkgver}.deb::https://github.com/NickMarcha/Nisaba/releases/download/v${pkgver}/@DEB@")
 sha256sums=('@SHA256@')
 
 package() {
