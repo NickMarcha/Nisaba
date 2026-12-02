@@ -1,0 +1,33 @@
+[package]
+name = "nisaba-core"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Markdown parsing, projection, line diffs and index rows shared by the Nisaba server, desktop app and web client."
+publish = false
+
+[lib]
+name = "nisaba_core"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen", "dep:serde-wasm-bindgen"]
+
+[dependencies]
+indexmap = { version = "2", features = ["serde"] }
+saphyr = { version = "0.4", default-features = false }
+serde = { version = "1", features = ["derive"] }
+similar = { version = "3", default-features = false }
+wasm-bindgen = { version = "0.2", optional = true }
+serde-wasm-bindgen = { version = "0.6", optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+js-sys = "0.3"
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+getrandom = "0.4"
+
+[dev-dependencies]
+proptest = "1"

@@ -18,7 +18,7 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
 
 ## Phase 1: core and sync
 
-1. Rust core library: parse, project, line diff, index rows. Built native and as WebAssembly.
+1. ~~Rust core library~~ Done: `crates/nisaba-core` (parse, project, line diff, extract, index rows, ids; native and WebAssembly).
 2. Rust server in `single` mode:
    - per-workspace SQLite with an update log and compaction
    - the vault manifest

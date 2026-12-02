@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1de4839e041004afe945c70610bbb9a546f060bfd28cab57899e00146c15df81 # shrinks to lines = ["  folded"], body = ""
+cc 0a862331655ec8c8cbd0067813ba4c6d8454ce4cb461684bc1a6fda99e794c98 # shrinks to props = {}, body = "---\na\n---"
