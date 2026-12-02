@@ -57,6 +57,23 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --target wasm32-unknown-unknown --features wasm
 
+  server-next:
+    name: Sync server (rebuild)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/nisaba-server
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/nisaba-server
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
   desktop:
     name: Desktop (Rust check, Linux)
     runs-on: ubuntu-22.04

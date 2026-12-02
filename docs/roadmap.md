@@ -19,7 +19,7 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
 ## Phase 1: core and sync
 
 1. ~~Rust core library~~ Done: `crates/nisaba-core` (parse, project, line diff, extract, index rows, ids; native and WebAssembly).
-2. Rust server in `single` mode:
+2. ~~Rust server in `single` mode~~ Done: `crates/nisaba-server` (see its README and PROTOCOL.md). Follow-ups: move Markdown projection off the workspace thread, cap per-connection send queues, history retention setting, reserved Windows file names in the Markdown copy.
    - per-workspace SQLite with an update log and compaction
    - the vault manifest
    - the versioned sync protocol with sequence numbers

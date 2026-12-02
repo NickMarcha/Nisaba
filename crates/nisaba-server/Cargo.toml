@@ -1,0 +1,39 @@
+[package]
+name = "nisaba-server"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Nisaba sync server: Loro documents over WebSocket, stored in one SQLite file per workspace."
+publish = false
+
+[lib]
+name = "nisaba_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nisaba-server"
+path = "src/main.rs"
+
+[dependencies]
+nisaba-core = { path = "../nisaba-core" }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+loro = "=1.19.1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tower-http = { version = "0.6", features = ["fs", "set-header"] }
+tower = "0.5"
+futures-util = "0.3"
+urlencoding = "2"
+
+[dev-dependencies]
+tokio-tungstenite = "0.28"
+tempfile = "3"
+tokio = { version = "1", features = ["process"] }
+
+# Loro is slow without optimisation; the tests move thousands of docs.
+[profile.dev.package."*"]
+opt-level = 2

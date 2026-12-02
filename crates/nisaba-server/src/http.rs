@@ -1,0 +1,315 @@
+//! HTTP: `/healthz`, the `/sync` WebSocket behind the token, and the web
+//! client's static files.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use futures_util::{SinkExt, StreamExt};
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeaderLayer;
+
+use crate::protocol::{self, close, code, ClientMsg, DecodeError, ServerMsg};
+use crate::workspace::{self, Cmd, Out};
+
+/// The same policy as the prototype server, so the Docker image can switch.
+pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data: blob: https: http:; font-src 'self' data:; \
+     connect-src 'self' ws: wss: http: https:; frame-src 'none'; object-src 'none'; \
+     base-uri 'self'; form-action 'none'; frame-ancestors 'none'";
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Open workspaces by name. Single mode has one entry; multi mode would open
+/// them on demand here.
+pub struct Registry {
+    pub workspaces: HashMap<String, Arc<workspace::Handle>>,
+}
+
+pub struct AppState {
+    pub registry: Registry,
+    pub token: Option<String>,
+    pub max_message_bytes: usize,
+    next_conn: AtomicU64,
+}
+
+pub fn router(
+    registry: Registry,
+    token: Option<String>,
+    max_message_bytes: usize,
+    web_dir: Option<&std::path::Path>,
+) -> Router {
+    let state = Arc::new(AppState {
+        registry,
+        token,
+        max_message_bytes,
+        next_conn: AtomicU64::new(1),
+    });
+    let sync = Router::new()
+        .route("/sync", get(sync_ws))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
+    let mut app = Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .merge(sync);
+    if let Some(dir) = web_dir {
+        // The page holds no notes, so it is not behind the token.
+        let csp = SetResponseHeaderLayer::overriding(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CSP),
+        );
+        let files = tower::ServiceBuilder::new()
+            .layer(csp)
+            .service(ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html"))));
+        app = app.fallback_service(files);
+    }
+    app.with_state(state)
+}
+
+/// Constant-time comparison, so response timing does not leak the token.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// `Authorization: Bearer <token>`, or `?token=` since browsers cannot set
+/// headers on a WebSocket. Checked before the upgrade.
+async fn require_token(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let Some(expected) = state.token.as_deref() else {
+        return next.run(req).await;
+    };
+    let from_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_string);
+    let from_query = || {
+        req.uri().query().and_then(|q| {
+            q.split('&')
+                .find_map(|kv| kv.strip_prefix("token="))
+                .map(|t| {
+                    urlencoding::decode(t)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_default()
+                })
+        })
+    };
+    match from_header.or_else(from_query) {
+        Some(given) if constant_time_eq(given.as_bytes(), expected.as_bytes()) => {
+            next.run(req).await
+        }
+        _ => (StatusCode::UNAUTHORIZED, "missing or wrong token").into_response(),
+    }
+}
+
+async fn sync_ws(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {
+    let max = state.max_message_bytes;
+    ws.max_message_size(max)
+        .max_frame_size(max)
+        .on_upgrade(move |socket| connection(socket, state))
+}
+
+/// Why a connection is being closed: an error message, then a close frame.
+struct Refusal {
+    close: u16,
+    code: &'static str,
+    msg: String,
+}
+
+fn refuse(close: u16, code: &'static str, msg: impl Into<String>) -> Refusal {
+    Refusal {
+        close,
+        code,
+        msg: msg.into(),
+    }
+}
+
+type Incoming = (ClientMsg, Vec<Vec<u8>>);
+
+/// Decode one WebSocket message. Ok(None) for control frames.
+fn read(m: Message) -> Result<Option<Incoming>, Refusal> {
+    match m {
+        Message::Binary(b) => protocol::decode::<ClientMsg>(&b)
+            .map(Some)
+            .map_err(|e| match e {
+                DecodeError::Version(_) => refuse(
+                    close::VERSION_MISMATCH,
+                    code::VERSION_MISMATCH,
+                    e.to_string(),
+                ),
+                _ => refuse(close::BAD_MESSAGE, code::BAD_MESSAGE, e.to_string()),
+            }),
+        Message::Text(_) => Err(refuse(
+            close::BAD_MESSAGE,
+            code::BAD_MESSAGE,
+            "text frames are not part of the protocol",
+        )),
+        _ => Ok(None),
+    }
+}
+
+/// Turn a message after hello into a command for the workspace.
+fn command(conn: u64, (msg, mut blobs): Incoming) -> Result<Cmd, Refusal> {
+    let wrong_blobs = || {
+        refuse(
+            close::BAD_MESSAGE,
+            code::BAD_MESSAGE,
+            "wrong number of blobs for this message",
+        )
+    };
+    match msg {
+        ClientMsg::Update { id, reference } if blobs.len() == 1 => Ok(Cmd::Update {
+            conn,
+            id,
+            reference,
+            bytes: blobs.remove(0),
+        }),
+        ClientMsg::Push { ids } if blobs.len() == ids.len() => Ok(Cmd::Push {
+            conn,
+            items: ids.into_iter().zip(blobs).collect(),
+        }),
+        ClientMsg::Eph { id } if blobs.len() == 1 => Ok(Cmd::Eph {
+            conn,
+            id,
+            bytes: blobs.remove(0),
+        }),
+        ClientMsg::Hello { .. } => Err(refuse(
+            close::BAD_MESSAGE,
+            code::BAD_MESSAGE,
+            "hello was already sent",
+        )),
+        _ => Err(wrong_blobs()),
+    }
+}
+
+async fn connection(socket: WebSocket, state: Arc<AppState>) {
+    let conn = state.next_conn.fetch_add(1, Ordering::Relaxed);
+    let (mut sink, mut stream) = socket.split();
+    let (out, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
+
+    // Everything the server sends goes through this queue, in order.
+    let writer = tokio::spawn(async move {
+        while let Some(o) = out_rx.recv().await {
+            let msg = match o {
+                Out::Frame(bytes) => Message::Binary(bytes),
+                Out::Close(code, reason) => {
+                    let _ = sink
+                        .send(Message::Close(Some(CloseFrame {
+                            code,
+                            reason: reason.into(),
+                        })))
+                        .await;
+                    break;
+                }
+            };
+            if sink.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    if let Err(Some(r)) = serve(conn, &state, &mut stream, &out).await {
+        let err = ServerMsg::Error {
+            code: r.code.into(),
+            msg: r.msg.clone(),
+            id: None,
+            reference: None,
+        };
+        let _ = out.send(Out::Frame(protocol::encode(&err, &[]).into()));
+        let _ = out.send(Out::Close(r.close, r.msg));
+    }
+    drop(out);
+    let _ = writer.await;
+}
+
+/// Run one connection: hello, then commands until the socket closes.
+/// Err(None) means the client went away without saying anything wrong.
+async fn serve(
+    conn: u64,
+    state: &AppState,
+    stream: &mut futures_util::stream::SplitStream<WebSocket>,
+    out: &workspace::Outbox,
+) -> Result<(), Option<Refusal>> {
+    let first = tokio::time::timeout(HELLO_TIMEOUT, async {
+        while let Some(Ok(m)) = stream.next().await {
+            if let Some(msg) = read(m)? {
+                return Ok(Some(msg));
+            }
+        }
+        Ok(None)
+    })
+    .await;
+    let (msg, blobs) = match first {
+        Ok(Ok(Some(m))) => m,
+        Ok(Err(r)) => return Err(Some(r)),
+        Ok(Ok(None)) | Err(_) => return Err(None),
+    };
+    let ClientMsg::Hello {
+        workspace,
+        last_seq,
+        dirty,
+    } = msg
+    else {
+        return Err(Some(refuse(
+            close::BAD_MESSAGE,
+            code::BAD_MESSAGE,
+            "the first message must be hello",
+        )));
+    };
+    let Some(ws) = state.registry.workspaces.get(&workspace).cloned() else {
+        let msg = format!("no workspace named {workspace:?}");
+        return Err(Some(refuse(
+            close::UNKNOWN_WORKSPACE,
+            code::UNKNOWN_WORKSPACE,
+            msg,
+        )));
+    };
+    if blobs.len() != dirty.len() {
+        return Err(Some(refuse(
+            close::BAD_MESSAGE,
+            code::BAD_MESSAGE,
+            "hello needs one version vector per dirty doc",
+        )));
+    }
+    let not_running = || {
+        refuse(
+            close::INTERNAL,
+            code::BAD_MESSAGE,
+            "workspace is not running",
+        )
+    };
+    let dirty = dirty.into_iter().zip(blobs).collect();
+    // Per-user identity comes with per-user tokens; for now every client is "token".
+    let author = "token".to_string();
+    if !ws.send(Cmd::Hello {
+        conn,
+        out: out.clone(),
+        author,
+        last_seq,
+        dirty,
+    }) {
+        return Err(Some(not_running()));
+    }
+    let result = async {
+        while let Some(Ok(m)) = stream.next().await {
+            let Some(incoming) = read(m)? else { continue };
+            if !ws.send(command(conn, incoming)?) {
+                return Err(not_running());
+            }
+        }
+        Ok(())
+    }
+    .await;
+    ws.send(Cmd::Leave { conn });
+    result.map_err(Some)
+}
