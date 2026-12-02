@@ -6,14 +6,13 @@
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
 import { getServerUrl } from './dataLayer';
+import { parseServerAddress, wsParams } from '@nisaba/core/serverUrl';
 
 export const META_DOC_ID = '_meta';
 export const BLOCKS_DOC_ID = '_blocks';
 
 function buildSyncUrl(): string {
-  const u = getServerUrl().trim().replace(/\/$/, '');
-  const base = u.startsWith('ws') ? u : u.replace(/^http/, 'ws');
-  return base.endsWith('/sync') ? base : `${base}/sync`;
+  return `${parseServerAddress(getServerUrl()).ws}/sync`;
 }
 
 /**
@@ -22,7 +21,9 @@ function buildSyncUrl(): string {
 export function connectSync(docId: string, ydoc: Y.Doc): WebsocketProvider {
   const serverUrl = buildSyncUrl();
   const roomname = encodeURIComponent(docId.replace(/\\/g, '/'));
-  return new WebsocketProvider(serverUrl, roomname, ydoc);
+  return new WebsocketProvider(serverUrl, roomname, ydoc, {
+    params: wsParams(parseServerAddress(getServerUrl())),
+  });
 }
 
 /**

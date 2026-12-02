@@ -4,6 +4,7 @@
  */
 
 import matter from 'gray-matter';
+import { parseServerAddress, authHeaders } from '@nisaba/core/serverUrl';
 import type {
   DataLayer,
   IndexedBlock,
@@ -15,8 +16,24 @@ import type {
 const SERVER_URL_KEY = 'nisaba-web-server-url';
 const VIEW_CONFIG_KEY = 'nisaba-web-view-config';
 
+/** In dev the server runs separately; in a deployment the server also serves this page. */
+function defaultServerUrl(): string {
+  return import.meta.env.DEV ? 'http://localhost:8765' : window.location.origin;
+}
+
 export function getServerUrl(): string {
-  return localStorage.getItem(SERVER_URL_KEY) ?? 'http://localhost:8765';
+  return localStorage.getItem(SERVER_URL_KEY) ?? defaultServerUrl();
+}
+
+/**
+ * Opening the page as https://host/#token=abc stores the address with its token
+ * and removes the token from the address bar.
+ */
+export function captureTokenFromLocation(): void {
+  const m = window.location.hash.match(/token=([^&]*)/);
+  if (!m) return;
+  setServerUrl(`${parseServerAddress(getServerUrl()).http}#token=${m[1]}`);
+  history.replaceState(null, '', window.location.pathname + window.location.search);
 }
 
 export function setServerUrl(url: string): void {
@@ -28,19 +45,22 @@ export function setServerUrl(url: string): void {
 }
 
 function apiBase(): string {
-  const u = getServerUrl().trim().replace(/\/$/, '');
-  return u.startsWith('ws') ? u.replace(/^ws/, 'http') : u;
+  return parseServerAddress(getServerUrl()).http;
+}
+
+function headers(extra: Record<string, string> = {}): Record<string, string> {
+  return { ...authHeaders(parseServerAddress(getServerUrl())), ...extra };
 }
 
 export async function listFiles(): Promise<string[]> {
-  const res = await fetch(`${apiBase()}/api/files`);
+  const res = await fetch(`${apiBase()}/api/files`, { headers: headers() });
   if (!res.ok) throw new Error(`listFiles: ${res.status}`);
   return res.json();
 }
 
 export async function readFile(docId: string): Promise<string> {
   const encoded = encodeURIComponent(docId);
-  const res = await fetch(`${apiBase()}/api/files/${encoded}`);
+  const res = await fetch(`${apiBase()}/api/files/${encoded}`, { headers: headers() });
   if (!res.ok) {
     if (res.status === 404) return '';
     throw new Error(`readFile: ${res.status}`);
@@ -53,7 +73,7 @@ export async function saveFile(docId: string, content: string): Promise<void> {
   const encoded = encodeURIComponent(docId);
   const res = await fetch(`${apiBase()}/api/files/${encoded}`, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: headers({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ content }),
   });
   if (!res.ok) throw new Error(`saveFile: ${res.status}`);

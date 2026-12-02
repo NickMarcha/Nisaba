@@ -1,16 +1,19 @@
 // Nisaba sync server — WebSocket + Yjs CRDT sync with SQLite persistence.
 
+mod auth;
 mod indexer;
 mod logging;
 mod persistence;
 
 use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path,
         State,
     },
+    middleware,
     response::IntoResponse,
     routing::{get, put},
     Json,
@@ -94,6 +97,11 @@ struct AppState {
 
 #[tokio::main]
 async fn main() {
+    // `nisaba-sync-server healthcheck` is used by Docker's HEALTHCHECK (the image has no curl).
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        std::process::exit(if healthcheck() { 0 } else { 1 });
+    }
+
     logging::init();
 
     let db_path = std::env::var("NISABA_SYNC_DB").unwrap_or_else(|_| "sync.db".to_string());
@@ -131,14 +139,34 @@ async fn main() {
         }
     });
 
-    let app = Router::new()
+    let token = auth::token_from_env();
+    if token.is_none() {
+        warn!("NISABA_TOKEN is not set: anyone who can reach this server can read and change every note");
+    }
+
+    let protected = Router::new()
         .route("/sync/{doc_id}", get(ws_handler))
         .route("/api/files", get(api_list_files))
         .route("/api/files/{doc_id}", get(api_get_file).put(api_put_file))
+        .route_layer(middleware::from_fn_with_state(token, auth::require_token));
+
+    let mut app = Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .merge(protected);
+
+    // Serve the built web client when NISABA_WEB_DIR is set (the Docker image sets it).
+    // The page itself holds no notes, so it is not behind the token.
+    if let Ok(dir) = std::env::var("NISABA_WEB_DIR") {
+        info!("Serving web client from {}", dir);
+        let index = std::path::Path::new(&dir).join("index.html");
+        app = app.fallback_service(ServeDir::new(&dir).fallback(ServeFile::new(index)));
+    }
+
+    let app = app
         .layer(CorsLayer::permissive())
         .with_state(app_state.clone());
 
-    let addr = std::env::var("NISABA_SYNC_ADDR").unwrap_or_else(|_| "0.0.0.0:8765".to_string());
+    let addr = listen_addr();
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("Bind failed");
     info!("Sync server listening on {}", addr);
 
@@ -147,6 +175,26 @@ async fn main() {
     }
 
     axum::serve(listener, app).await.expect("Server failed");
+}
+
+fn listen_addr() -> String {
+    std::env::var("NISABA_SYNC_ADDR").unwrap_or_else(|_| "0.0.0.0:8765".to_string())
+}
+
+/// GET /healthz on the local port and check for a 200.
+fn healthcheck() -> bool {
+    use std::io::{Read, Write};
+    let port = listen_addr().rsplit(':').next().unwrap_or("8765").to_string();
+    let Ok(mut stream) = std::net::TcpStream::connect(format!("127.0.0.1:{port}")) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    if stream.write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n").is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 32];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    String::from_utf8_lossy(&buf[..n]).contains(" 200 ")
 }
 
 async fn ws_handler(

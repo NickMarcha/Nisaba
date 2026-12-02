@@ -546,7 +546,7 @@
         <input
           type="text"
           class="sync-input"
-          placeholder="Sync: ws://localhost:8765"
+          placeholder="Sync: https://host?token=..."
           bind:value={syncUrl}
           onblur={() => setSyncUrl(syncUrl)}
         />

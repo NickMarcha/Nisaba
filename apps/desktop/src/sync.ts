@@ -7,6 +7,7 @@
 
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
+import { parseServerAddress, authHeaders, wsParams } from '@nisaba/core/serverUrl';
 
 const SYNC_URL_KEY = 'nisaba-sync-url';
 
@@ -23,24 +24,24 @@ export function setSyncUrl(url: string): void {
 }
 
 /**
- * Build the server URL for y-websocket. User enters e.g. "ws://localhost:8765".
- * We append /sync so the final path is /sync/{roomname}.
+ * Build the server URL for y-websocket. User enters e.g. "https://host?token=abc"
+ * or "ws://localhost:8765". We append /sync so the final path is /sync/{roomname}.
  */
 function buildServerUrl(base: string): string {
-  const u = base.trim().replace(/\/$/, '');
-  return u.endsWith('/sync') ? u : `${u}/sync`;
+  return `${parseServerAddress(base).ws}/sync`;
 }
 
 function apiBase(baseUrl: string): string {
-  const u = baseUrl.trim().replace(/\/$/, '');
-  return u.startsWith('ws') ? u.replace(/^ws/, 'http') : u;
+  return parseServerAddress(baseUrl).http;
 }
 
 /**
  * Fetch doc IDs from server. Returns paths relative to vault (doc_id).
  */
 export async function listServerFiles(baseUrl: string): Promise<string[]> {
-  const res = await fetch(`${apiBase(baseUrl)}/api/files`);
+  const res = await fetch(`${apiBase(baseUrl)}/api/files`, {
+    headers: authHeaders(parseServerAddress(baseUrl)),
+  });
   if (!res.ok) throw new Error(`listServerFiles: ${res.status}`);
   return res.json();
 }
@@ -50,7 +51,9 @@ export async function listServerFiles(baseUrl: string): Promise<string[]> {
  */
 export async function readFileFromServer(baseUrl: string, docId: string): Promise<string> {
   const encoded = encodeURIComponent(docId);
-  const res = await fetch(`${apiBase(baseUrl)}/api/files/${encoded}`);
+  const res = await fetch(`${apiBase(baseUrl)}/api/files/${encoded}`, {
+    headers: authHeaders(parseServerAddress(baseUrl)),
+  });
   if (!res.ok) {
     if (res.status === 404) return '';
     throw new Error(`readFileFromServer: ${res.status}`);
@@ -70,7 +73,9 @@ export function connectSync(
 ): WebsocketProvider {
   const serverUrl = buildServerUrl(baseUrl);
   const roomname = encodeURIComponent(docPath.replace(/\\/g, '/'));
-  return new WebsocketProvider(serverUrl, roomname, ydoc);
+  return new WebsocketProvider(serverUrl, roomname, ydoc, {
+    params: wsParams(parseServerAddress(baseUrl)),
+  });
 }
 
 /**

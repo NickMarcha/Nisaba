@@ -312,7 +312,7 @@
           <input
             type="text"
             class="server-input"
-            placeholder="Server: http://localhost:8765"
+            placeholder="Server: https://host?token=..."
             bind:value={serverUrl}
             onblur={() => setServerUrl(serverUrl)}
           />
