@@ -1,171 +1,178 @@
-# Design Principles
+# Design principles
 
-## Core Philosophy
+These were revised in December 2026 after a review of the March 2026 prototype and a set of spikes. The [decision log](#decision-log) records what changed and why. [Architecture](architecture.md) has the details.
 
-### Client: Markdown is absolute source of truth
+## Goal
 
-On the **desktop client** (Windows/Mac/Linux), Markdown files are the **final source of truth**. Everything is derived from them:
+An Obsidian-style knowledge base you own, as easy to collaborate in as Notion, that you can host yourself.
 
-- The SQLite index is a **derived cache** — never the canonical store
-- Views, queries, relational data — all derived from parsing the Markdown vault
-- If the index is lost: rebuild from Markdown. No data loss
-- The client never treats a database (or any other format) as authoritative over the files
+The motivating case is a small team running a content pipeline: topics with a status, dates and owners, seen as a kanban board by one person and a calendar by another, edited by several people at once. See [the workflow](supported-workflows/multi-view-collaborative-pipeline.md).
 
-This is non-negotiable for the client.
+## Principles
 
-### Server: Performance + optional Markdown sync
+### Your notes are Markdown files you can open anywhere
 
-For the **sync server**:
+The vault is a folder of standard `.md` files. Obsidian, VS Code, vim or an agent can open and edit it at any time, without an export step, and Nisaba merges their edits back in.
 
-- The server may store data in a database for performance — acceptable
-- The server can offer a **Markdown sync option** for users who want Markdown-backed storage:
-  - Sync to a GitHub repo (e.g. hourly commits when changes occur)
-  - Write Markdown to local storage (filesystem) on the server
-- Users choose: DB-only for performance, or DB + Markdown for portability/backup
+The app keeps more than the files: a CRDT document per file with its history, a manifest of ids and paths, and a search index. These live beside the vault. Losing them loses history, not notes. Rebuilding from the Markdown files gives a working vault with history starting over.
 
-### Other principles
+Web-only users own plain files too. The server keeps a current Markdown copy of every workspace, as a folder for self-hosters and a git mirror or download for hosted users.
 
-- **Scripting is optional** — Power users can script; regular users work through the UI
-- **UI-first** — Typical users need no scripting or APIs for normal workflows
-- **SQLite as power-user interface** — The index is SQLite. Power users and plugins query it directly with SQL. Sensible defaults for most; full access when needed.
+### Round-trip rule
 
-## Design Rules
-
-### 1. Round-trip rule
-
-Never allow **data that cannot be represented in Markdown**.
-
-Every feature must round-trip:
+Nothing may exist in Nisaba that cannot be written to Markdown and read back:
 
 ```
-Markdown → index → views → Markdown
+Markdown → document → views → Markdown
 ```
 
-If something can't survive that cycle, it shouldn't exist in the system. This prevents the architecture from drifting into a Notion-style proprietary platform.
+If a feature cannot survive that cycle, it does not ship. This keeps Nisaba from turning into a database with a Markdown export.
 
-### 2. Rebuild from Markdown
+### Standard Markdown, no custom dialect
 
-Always enforce:
+The body is standard Markdown. Metadata is YAML frontmatter. Links are wikilinks `[[note]]`. No `((block refs))`, no `{{query}}`, no inline `key:: value`.
 
-```
-Markdown → rebuild everything
-```
+Inline HTML is part of standard Markdown and is allowed. Anything essential must still read as plain Markdown. Script-driven HTML blocks show as code in other editors, and that is acceptable for extras.
 
-If the SQLite database or server disappears:
+### One file is one record
 
-```
-delete index.db
-rebuild from markdown
-```
+A file is the unit for identity, sync, views and history. A topic is one file and one card. Nisaba does not store IDs for parts of a file.
 
-System fully recovers. This protects long-term integrity of user data.
+### Metadata lives in frontmatter
 
-### 3. No custom Markdown dialect
+Typed properties (status, owner, dates, relations) live in frontmatter only. The body is content. Values use formats Obsidian also reads, so the files keep their meaning in other tools.
 
-Do not create custom syntax in the body like `((block refs))` or `{{query}}`. Stick to:
+### Every change takes the same path
 
-- Standard Markdown in body
-- YAML frontmatter (metadata, including `block_ids`)
-- Wikilinks `[[note]]`
+Typing, a kanban drag, a property form, an agent editing a file and a git pull all become edits to the same document. No feature gets a side door.
 
-The closer to standard Markdown, the more future-proof the system.
+### Works fully offline
 
-### 4. Block index is internal only
+Both the desktop app and the browser work without a connection, for days if needed. The server is where collaborators meet, not the only copy.
 
-Files are the user-facing model. Blocks are an **internal index** for powering relational views — not a first-class or user-facing concept. Block IDs live in frontmatter (`block_ids` array), mapped to blocks by position. Body stays standard Markdown.
+### If there is no problem, don't make it a problem
 
-## Data Model
+When changes merge cleanly, merge them without asking. Show a light, dismissible notice only when two people changed the same thing. Never block, never create conflict copies for ordinary edits, never ask the user to pick a version.
 
-### File-based storage
+History is the safety net. It is shared across devices, kept for a long time, shows who changed what and when, and can restore one paragraph or one property without touching the rest.
+
+### Edits beat deletes
+
+If a file was deleted on one device and edited on another, the edited file comes back. Losing work is worse than a stray note.
+
+### Agents are authors
+
+An agent editing files is treated like a person editing files: its edits merge the same way, show in history under its name and can be undone. Agents get scoped access through MCP tokens. In the hosted version, agents run on the user's machine, not on the server.
+
+### Self-hosted and hosted run the same code
+
+The server is one binary. A self-hosted workspace and a hosted one are the same directory format, so moving between them is copying a folder.
+
+### UI first, scripting optional
+
+Regular users work through the UI: views, filters, forms. Power users can query the index with SQL and use MCP. Nobody needs an API for normal work.
+
+## Data model
+
+### Files
 
 ```
 vault/
-  note-a.md
-  note-b.md
-  project-x.md
+  why-i-still-use-notion.md
+  g2i.md
+  people/theo.md
+  .nisaba/
+    schemas/topic.md
+    views/pipeline.md
 ```
 
-Each Markdown file is the primary object. Relations via `[[links]]`, tags, frontmatter.
-
-### Block index (internal)
-
-For relational queries, the indexer extracts blocks. Block IDs in frontmatter (`block_ids`) map to blocks by order:
+### A record
 
 ```yaml
 ---
-type: task
-block_ids: [abc123, def456, ghi789]
+id: 01JTOPIC0001
+type: topic
+status: in progress
+release_date: 2026-12-10
+owner: "[[Theo]]"
+sponsors:
+  - "[[G2I]]"
+tags:
+  - ai
 ---
-# Project Alpha
-- [ ] Task 1
-- [ ] Task 2
-- [ ] Task 3
+# Why I still use Notion
+
+Free-form notes, checklists, links.
 ```
 
-Indexer assigns `block_ids[i]` to block at position i. Stable IDs; body stays clean. **Block ID generation:** Generate UUID for new blocks; include `block_ids` in every write (auto-save or explicit). No explicit save required — app auto-saves; block_ids ride along with content.
+`id` is generated when the file is created and never changes. Renames and moves keep it.
 
-### Typed properties
+### Schemas
 
-Metadata lives in **frontmatter only**. Body is content.
+Schemas are optional Markdown files under `.nisaba/schemas/`. They give properties types for forms and views. Regular users get them from templates. The format, property types and versioning are described in [Architecture](architecture.md#schemas-and-views).
 
-```yaml
----
-type: task
-status: open
-assignee: [[Alice]]
-due: 2026-04-01
-priority: 2
----
-```
+Schemas carry a `version` field so migrations can be traced.
 
-Indexer interprets types; SQLite stores typed values. Links `[[Alice]]` and tags `#tag` in the body are indexed (standard Markdown). No inline `Key: value` extraction — keeps round-trip simple and avoids ambiguity.
+## Decision log
 
-**Schema definitions** (optional): Notes can define schemas that other notes inherit. Each vault has a schema folder:
-
-```
-vault/
-  schemas/
-    core/       — Built-in (task, project, person). Copied on vault init; editable.
-    plugin/     — Schemas added by plugins (e.g. plugin-id/task.md)
-    userdefined/ — Custom schemas created by power users
-```
-
-Precedence: userdefined > plugin > core. Regular users never touch this; they use templates. Power users and plugins add schemas.
-
-**Schema versioning:** Schemas include a `version` field. Support **migrations** so schema evolution is traceable and can be applied when the format changes.
-
-## Decision Log
+### December 2026 rebuild
 
 | Decision | Rationale |
-|----------|-----------|
-| **AGPL-3.0 license** | Copyleft for network use. Hosted forks must share source. Protects the project from proprietary SaaS derivatives while allowing self-hosting. |
-| **Svelte over React** | Smaller bundle, no virtual DOM overhead, reactive by default. Aligns with lightweight web client. CodeMirror and Yjs are framework-agnostic. |
-| **UI + SQLite for queries** | Most users: views via UI only. Power users: direct SQL on index.db. No custom DSL; SQL matches the store. Plugins can use SQL or index API. |
-| **Frontmatter only for metadata** | Typed metadata (status, assignee, due) in YAML frontmatter. No inline body extraction. Keeps round-trip unambiguous; body stays content. |
-| **Schema folder structure** | `vault/schemas/{core,plugin,userdefined}/`. Core = built-in; plugin = extensions; userdefined = power users. Precedence: userdefined > plugin > core. |
-| **Server DB: SQLite** | SQLite for self-hosting (zero config, sufficient). Postgres only for non-self-hosted SaaS with many tenants. |
-| **CRDT persistence** | Yjs state in SQLite (blob per doc). Markdown materialization on save + 30s debounce. |
-| **Auth: self-hosted** | Users in server DB. No external OAuth required. OAuth optional for teams. |
-| **Git backup: both** | Desktop app and server can each run git backup. User configures per context. |
-| **Block IDs in frontmatter** | `block_ids` array in YAML; mapped by position. Body stays standard Markdown. |
-| **Tauri over Electron** | Smaller binaries, better performance for indexing, Rust excellent for file watching. See [Architecture](architecture.md#tech-choices). |
-| **CodeMirror over ProseMirror** | Markdown-first; CodeMirror is modular and has collaborative plugins. ProseMirror is more WYSIWYG-focused. |
-| **Yjs over Automerge** | Mature, fast, works with CodeMirror. Better ecosystem support. |
-| **SQLite for local index** | Zero config, fast, portable, rebuildable. Only a cache — never source of truth. |
-| **File-based + block index** | Files for portability; block index for relational views. Best of both without polluting Markdown. |
+|---|---|
+| **One file is one record; drop `block_ids`** | Positional block IDs in frontmatter shift whenever someone inserts a line, break under concurrent edits, and no external editor or agent maintains them. The pipeline workflow never needs anything smaller than a file. |
+| **Stable `id` in frontmatter** | The path is not a stable identity: renames forked documents, and two `untitled.md` files merged into one. A frontmatter id survives renames done in Explorer, git or by agents. A server-side mapping would not. |
+| **Properties as a map in the CRDT, written out as frontmatter** | Frontmatter stored as text merges character by character, which can produce `status: recordedin progress`. A map merges per key, and list properties merge per value. YAML comments in frontmatter are lost. |
+| **CRDT state as the live editing state, Markdown as its projection** | Offline editing and merging need a common ancestor, which a plain file does not have. The files stay the portable, editable form, and edits to them merge back. This replaces "Markdown is the sole source of truth; everything is derived". |
+| **Loro instead of Yjs** | History with authors and real timestamps per change is built in, and the same Rust code runs on the server and in the browser. Tested in `spikes/loro-offline` and `spikes/loro-sync`. Yjs stays the fallback. |
+| **Rust for core and server, one implementation** | The browser has to parse and index offline, so the core must run in WebAssembly too. The prototype had the indexer twice, and the copies drifted. Go was evaluated for a full rewrite and rejected because of its WebAssembly output and young CRDT libraries. |
+| **Tauri kept, Electron as fallback** | Benchmarked on CachyOS: WebKitGTK matched Chromium for typing and scrolling. Confirm on Ubuntu 24.04 with Intel graphics. |
+| **Desktop runs the server locally** | One write path, and the window shell stays thin and replaceable. |
+| **Line-level import of external edits** | Character-level diffing mangled two concurrent rewrites of one sentence. |
+| **Silent merge, notices for same-field conflicts, history as the safety net** | Based on research into Google Docs, Notion, Obsidian Sync, Figma, Linear, Bear and Ink & Switch's Patchwork. Users dislike interruptions and conflict copies. They also dislike silent damage, which good history fixes. |
+| **Edits beat deletes** | Tested in `spikes/loro-sync`. |
+| **One SQLite file per workspace on the server** | Isolation by file, export by copying, same code for self-hosted and hosted. A small Postgres holds accounts and billing for the hosted version. |
+| **Markdown copy on the server always on** | Users who only use the web client should own plain files too. This was optional in the original design. |
+| **MCP before built-in agents** | Users of comparable tools value bringing their own agent most. Anytype, Outline and Notion ship official MCP servers. |
+| **Sandboxed iframes for script HTML; plugins later** | Sanitise inline HTML. Scripts run in an iframe with no same-origin access. Plugins wait until the data model is stable, because a plugin API freezes what is under it. Obsidian's experience shows a sandbox cannot be added later. |
 
-## Options Considered
+### Kept from March 2026
 
-### File-based vs block-based model
+| Decision | Rationale |
+|---|---|
+| **AGPL-3.0** | Hosted forks must share source. Self-hosting stays free. |
+| **Svelte** | Smaller bundle, no virtual DOM. Plugins will run in iframes and workers, so the framework choice does not leak into the plugin API. |
+| **CodeMirror** | Markdown-first. ProseMirror-style editors treat Markdown as an export format. |
+| **Frontmatter only for metadata** | Keeps the body as content and the round trip unambiguous. |
+| **UI first; SQL and MCP for power users** | No custom query language. |
+| **SQLite for the local index** | Zero config, fast, rebuildable. |
+| **Self-hosted auth by default** | Users in the server database. OAuth optional for teams. |
 
-- **File-based (Obsidian):** Simple, portable, Git-friendly. Weak for relational queries (tasks inside notes).
-- **Block-based (Logseq, Notion):** Powerful queries. Tends to destroy Markdown portability (block IDs in files).
+### Superseded
 
-**Chosen:** Hybrid. Markdown files = storage. Blocks = indexed representation in SQLite only. User never sees blocks; they power views.
+| Decision | Replaced by |
+|---|---|
+| Markdown is the sole source of truth; everything is derived | CRDT document as live state, Markdown as its projection, external edits merged back |
+| Positional `block_ids` in frontmatter | One file is one record |
+| Yjs | Loro |
+| Yjs state as one blob per document, saved after every update | Update log per workspace with compaction and history |
+| Merge external edits through an in-app confirm view | Automatic line-level merge, notices only for same-field conflicts |
+| Schemas under `vault/schemas/{core,plugin,userdefined}/` | `.nisaba/schemas/`. Plugin schemas wait for the plugin system. |
+| Git as the backup mechanism | Server-side history, plus the always-on Markdown copy, which can be a git mirror |
 
-### Tauri vs Electron
+## Options considered
 
-- **Tauri:** Smaller binaries, system webview, Rust backend, better performance, path to mobile.
-- **Electron:** Massive ecosystem, JS-only friendly, many editor components. Large bundles, higher RAM.
+### File-based or block-based
 
-**Chosen:** Tauri. Performance matters for indexing and file watching.
+File-based tools such as Obsidian are simple, portable and work with git, but they are weak at querying things inside notes. Block-based tools such as Logseq and Notion query well, but tend to put block IDs into files or move data into a database. Logseq moved to a database after years of sync data-loss reports with files.
+
+Chosen: file-based, with one file per record. Relational views work on files and their properties.
+
+### Merge experience after offline work
+
+- **Auto-merge, then review.** Chosen, with notices only where two people touched the same thing.
+- **Offline work as a branch reviewed before merging**, as in Ink & Switch's Upwelling. Too heavy for text, and its authors said so too. It may come back as optional private drafts.
+- **Conflict copies** (Dropbox, Bear) and **pick-a-version dialogs** (iCloud apps). Users dislike both.
+
+### Tauri or Electron
+
+Tauri uses the system webview: WebView2 on Windows, WebKit on macOS, WebKitGTK on Linux. Electron ships Chromium everywhere. The Linux benchmark found WebKitGTK good enough on a recent distro. Electron remains the fallback if older distros or Intel graphics show problems, or if plugins need Chromium's stronger isolation.

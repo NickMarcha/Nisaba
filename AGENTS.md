@@ -6,14 +6,15 @@ This file orients AI agents working on Nisaba. Read it at the start of a session
 
 **Nisaba** is a local-first, Markdown-native knowledge base. It combines Obsidian-style file ownership with Notion-style collaboration and relational views. Self-hostable, no vendor lock-in.
 
-**Current state:** Concept phase. Documentation split into `README.md` and `docs/`. No implementation yet. See [docs/roadmap.md](docs/roadmap.md) for MVP scope.
+**Current state:** Planning a rebuild (December 2026). `apps/` and `packages/` hold the March 2026 prototype, whose sync layer and data model are being replaced. `spikes/` holds the tests behind the new design. See [docs/roadmap.md](docs/roadmap.md).
 
 ## Key Constraints
 
-- **Client:** Markdown is the sole source of truth. Everything (index, views, queries) is derived from `vault/*.md`. SQLite is a derived cache, never canonical.
-- **Server:** May use a database for performance. Optional Markdown sync (GitHub or local storage).
-- **Data model:** File-based user-facing; block index is internal only for relational views.
-- **No custom Markdown dialect (body).** Standard Markdown body; YAML frontmatter (including `block_ids`); wikilinks.
+- **Files you own:** The vault is standard `.md` files that any editor can open and edit. Each file has a Loro CRDT document with its live state and history; the file is written from it, and external edits merge back line by line.
+- **One file is one record.** Stable `id` in frontmatter. No `block_ids`.
+- **One write path.** Every change goes through the document. No REST content writes.
+- **Offline first** on desktop and in the browser. Merge silently; notices only when two people changed the same thing; history is the safety net.
+- **No custom Markdown dialect.** Standard Markdown body, YAML frontmatter, wikilinks.
 
 ## Documentation Map
 
@@ -42,11 +43,11 @@ The `.agent/` folder contains project-specific guidance. **Read and apply** thes
 
 ## Tech Stack (Planned)
 
-See [docs/architecture.md](docs/architecture.md). Desktop: Tauri, Svelte, Rust, SQLite. Editor: CodeMirror. Collaboration: Yjs. Server: Rust, Axum, Yjs websocket.
+See [docs/architecture.md](docs/architecture.md). Core: one Rust library, built native and as WebAssembly. CRDT: Loro. Server: Rust, Axum, SQLite per workspace. Web: Svelte 5, CodeMirror 6, loro-codemirror. Desktop: Tauri 2 running the server locally (Electron as fallback).
 
 ## Quick Reference
 
-- Markdown → rebuild everything. Index is disposable.
-- Round-trip rule: Markdown → index → views → Markdown. No data that can't survive that cycle.
+- Index is disposable. Losing CRDT state loses history, not notes.
+- Round-trip rule: Markdown → document → views → Markdown. No data that can't survive that cycle.
 - UI-first; scripting optional. Regular users need no APIs.
 - Writing? Apply `.agent/Signs_of_AI_writing.md`. UI? Apply `.agent/Uncodixfy.md`.

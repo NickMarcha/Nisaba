@@ -1,0 +1,23 @@
+{
+  "name": "loro-sync-spike",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.js",
+    "server": "node server.js",
+    "test": "node build.js && node test.js"
+  },
+  "dependencies": {
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.2",
+    "chokidar": "^6.0.0",
+    "codemirror": "^6.0.2",
+    "esbuild": "^0.28.2",
+    "idb-keyval": "^6.3.0",
+    "loro-codemirror": "^0.3.3",
+    "loro-crdt": "^1.19.1",
+    "playwright-core": "^1.65.2",
+    "ws": "^8.23.1",
+    "yaml": "^2.9.1"
+  }
+}

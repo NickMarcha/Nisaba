@@ -1,45 +1,65 @@
 # Roadmap
 
-Decisions (license, stack, data model) are in [Design Principles](design-principles.md#decision-log) and [Architecture](architecture.md).
+Revised December 2026. Decisions are in [Design principles](design-principles.md#decision-log). How they fit together is in [Architecture](architecture.md).
 
-## MVP Scope — Complete
+## Done
 
-First version includes:
+- **March 2026 prototype** in `apps/` and `packages/`. It showed live editing between desktop and web, and table, kanban and calendar views. Its sync layer and data model are being replaced.
+- **Spikes, December 2026:**
+  - Loro merge behaviour, in `spikes/loro-offline`.
+  - Editor, sync server and file bridge, in `spikes/loro-sync`.
+  - Tauri and Electron on Linux, on the CachyOS machine.
 
-1. Desktop vault
-2. Markdown editing
-3. SQLite index (derived from Markdown)
-4. Relational queries (via views: Blocks, Links)
-5. Sync server + web client (real-time Yjs sync)
+## Before building
 
-**Skipped for MVP:**
+- Repeat the Linux webview benchmark on Ubuntu 24.04 with Intel graphics. This settles Tauri or Electron.
+- Send the two `loro-codemirror` fixes upstream.
+- Fix the prototype's unsafe preview, or stop running it, if it is used against anyone else's notes.
 
-- Plugins
-- Mobile apps
-- Public publishing
-- Advanced permissions
+## Phase 1: core and sync
 
-## Future Work
+1. Rust core library: parse, project, line diff, index rows. Built native and as WebAssembly.
+2. Rust server in `single` mode:
+   - per-workspace SQLite with an update log and compaction
+   - the vault manifest
+   - the versioned sync protocol with sequence numbers
+   - token auth
+3. Desktop file bridge with the rules from the spikes.
+4. A test harness with scripted clients that go offline, edit, rename, delete and reconnect. Port the spike checks into it. No feature work until it passes.
 
-Potential future features:
+## Phase 2: web client
 
-- Plugin system (query API, render hooks, view components — plugins must never modify Markdown format)
-- Advanced query language (if not covered by UI views)
-- Graph visualization
-- Public publishing
-- Mobile clients (initially: mobile browser → web client → sync server)
+1. CodeMirror with `loro-codemirror`, presence and undo.
+2. Offline storage in IndexedDB, and one writing tab per browser.
+3. Offline index with the core in WebAssembly and SQLite on OPFS.
+4. Table, kanban and calendar views that only render visible rows. Properties form. Schemas and saved views in `.nisaba/`.
 
-## Difficulty Estimate
+## Phase 3: desktop
 
-Building this is very doable but still a serious project.
+1. Tauri (or Electron) window around the web client, running the server locally.
+2. Vault folder handling on Windows and Linux first, then macOS.
 
-**Estimated complexity:**
+## Phase 4: merge notices and history
 
-- MVP: ~4–6 months solo
-- Full system: 1–2 years
+1. Notices for same-property conflicts, overlapping edits and files restored after delete.
+2. Changes since you were last here.
+3. History view: group by author and session, compare any two versions, restore a section or a property, named versions.
 
-**Most difficult parts:**
+## Phase 5: agents
 
-1. CRDT + Markdown reconciliation
-2. Fast indexing
-3. Query system
+1. MCP server with scoped tokens.
+2. On desktop, host the user's agent CLIs on the vault, with edits attributed in history.
+
+## Phase 6: hosting
+
+1. Docker image for self-hosters, with the Markdown folder on a volume.
+2. `multi` mode, a placement table, object-storage replication, and a Postgres control plane for accounts and billing.
+
+## Later
+
+- Sanitised inline HTML, and sandboxed iframes for script blocks.
+- Plugin API, once the data model has stopped changing.
+- Scheduled agents with run limits.
+- Optional private drafts.
+- Mobile, starting with the web client in a mobile browser.
+- Public publishing.

@@ -1,215 +1,310 @@
 # Architecture
 
+This describes the planned rebuild, decided in December 2026. The code in `apps/` and `packages/` is the March 2026 prototype and does not follow it. See [Prototype status](#prototype-status) at the end. Test results that back these decisions are in `spikes/`.
+
 ## Overview
 
-The system separates **storage**, **indexing**, and **collaboration**.
+Nisaba keeps a folder of Markdown files in sync between people and devices. Each file has a CRDT document that holds its live editing state and its history. The `.md` file is written out from that document after every change, and edits made to the file by other programs are merged back in.
 
 ```
-Markdown Files (source of truth)
-            │
-            ▼
-Indexing Engine (SQLite)
-            │
-            ▼
-Query + View Layer (relational views, dashboards)
+ Desktop                                         Browser
+ ┌──────────────────────────────────────┐        ┌──────────────────────────┐
+ │ vault/*.md                           │        │ web UI                   │
+ │    ⇅ file bridge                     │        │ Loro docs in IndexedDB   │
+ │ local server (Loro docs, index)      │        │ index in SQLite (OPFS)   │
+ │    ⇅                                 │        └────────────┬─────────────┘
+ │ web UI in a Tauri window             │                     │
+ └──────────────────┬───────────────────┘                     │
+                    │        WebSocket sync protocol          │
+                    └──────────────┬──────────────────────────┘
+                                   │
+                       Workspace server (same binary)
+                       one SQLite file per workspace
+                       Markdown folder kept current
 ```
 
-Realtime editing operates separately:
+There are four parts:
 
-```
-Editor
-  │
-  ▼
-Collaboration Layer (CRDT)
-  │
-  ▼
-Sync Server
-  │
-  ▼
-Materialized Markdown Files
+1. A **core library** in Rust that parses Markdown, writes it back out, diffs text, builds index rows and turns view queries into SQL. It compiles to native code for the server and desktop, and to WebAssembly for the browser, so there is one implementation.
+2. A **server binary** that stores workspaces and relays changes. It runs in `single` mode for self-hosting and on the desktop, and in `multi` mode for hosted workspaces.
+3. A **web client** with the editor and views. It works offline in the browser.
+4. A **desktop app**: a Tauri window around the web client, talking to a local copy of the server that also watches the vault folder.
+
+## Data model
+
+### One file is one record
+
+Each `.md` file is one record. A topic in a content pipeline is one file and one kanban card. There are no stored IDs for parts of a file. The index may list checklist items and headings as read-only entries, which needs no IDs.
+
+### Identity
+
+Every file has an `id` in its frontmatter, a short random string generated on creation. The path is not the identity. The vault manifest maps ids to paths, so a rename is a path change and keeps history and links.
+
+```yaml
+---
+id: 01JTOPIC0001
+type: topic
+status: in progress
+owner: "[[Theo]]"
+tags:
+  - ai
+  - tooling
+---
+# Why I still use Notion
 ```
 
-The database can always be rebuilt from Markdown.
+### The document behind each file
+
+Each file has one [Loro](https://loro.dev) document with:
+
+| Container | Holds | Merge behaviour |
+|---|---|---|
+| `body` (text) | Everything after the frontmatter | Character-level merge |
+| `props` (map) | Scalar properties such as `status`, `due`, `owner` | Per key. When two people set the same key, the app picks the later edit by wall-clock time and shows a notice. |
+| `set:<key>` (map per list property) | List properties such as `tags`, `relations`. Each value maps to true or false. | Per value, so two people adding different tags both keep theirs |
+
+Loro's own rule for concurrent map writes orders them by a logical clock, not by time, so the person with more history wins. The app stores a timestamp with each property value and resolves by time instead.
+
+### Writing the file
+
+The file is a deterministic projection of the document. `id` comes first, the other keys follow in sorted order, YAML is written in one normalised style, and line endings are LF. YAML comments in frontmatter do not survive. Re-reading a file the app wrote produces no edits, which the spike confirmed.
+
+Property values use formats that Obsidian's Properties panel also reads: quoted `"[[links]]"`, YAML lists, ISO dates. The vault stays useful when opened in Obsidian or any other Markdown editor.
+
+### Vault manifest
+
+Each workspace has one manifest document with a map of `id` to `{path, deleted, deletedAtVersion}`. It records:
+
+- renames, as a path change
+- deletes, with the version of the file's document at the moment of deletion, so a later edit can be detected
+- path collisions, such as two people creating `untitled.md` offline. The second gets `untitled (2).md`, and the resolved name is stored in the manifest when the collision is first seen. A computed name would shift if the other file were deleted.
+
+### Schemas and views
+
+Schemas and saved views are files in the vault under `.nisaba/`, so they sync and stay with the notes. Per-user preferences such as the last open view and column widths stay local. Whether the view format should match Obsidian Bases is open.
+
+Schema files keep the format from the original design:
+
+```yaml
+---
+type: schema
+name: topic
+version: 1
+properties:
+  status:
+    type: select
+    options: [to stream, recorded, in progress, done]
+  release_date:
+    type: date
+  owner:
+    type: relation
+    target_type: person
+---
+```
+
+Property types are `text`, `number`, `date`, `select`, `multi_select`, `relation` and `checkbox`.
+
+### Index
+
+The index is a SQLite database built from the documents. It lives outside the vault, in the app data folder on desktop and in OPFS in the browser. Deleting it loses nothing. Views (table, kanban, calendar) query it.
+
+## Sync
+
+### One write path
+
+Every change goes through the document: typing, a kanban drag, a property form, an agent editing a file. There is no REST endpoint that writes content. The prototype had two write paths that did not know about each other, and most of its sync bugs came from that.
+
+### Creating documents
+
+Only one place creates a document from Markdown. If two devices each load the same file into a fresh document and then sync, the body appears twice. The spike reproduced this.
+
+- The device that first meets a file with no known document creates it, in a deterministic way, so the same file content on two devices produces identical documents that merge into one.
+- If two devices create documents for the same `id` with different content before syncing (for example after a git clone), the server keeps the first and turns the second into a conflict copy with a new `id`. This is planned and not yet tested.
+
+### Protocol
+
+Messages carry a version number (`v`) so clients and servers of different versions can detect each other. On connect:
+
+1. The client sends the manifest version, the last server sequence number it saw, and versions for documents it changed while offline.
+2. The server replies with all missing updates in one batch and asks for what it lacks.
+3. After that, both sides stream live updates.
+
+In the spike, reconnecting a 5,000-document vault with 20 changed documents took 32 ms and 4 messages. That version sent a version vector for every document, 182 KB, which the sequence number replaces.
+
+Clients authenticate with a token. Hosted workspaces need per-user tokens and permissions.
+
+### Storage
+
+- **Server.** One SQLite file per workspace holds the update log, document snapshots, the manifest and permissions. A background job compacts the update log into snapshots and keeps history according to the retention setting.
+- **Desktop.** Documents are stored in the app data folder, next to but outside the vault.
+- **Browser.** Documents are stored in IndexedDB. Two tabs offline at once is not handled yet. The likely fix is one writing tab per origin, coordinated with the Web Locks API.
+
+## Desktop file bridge
+
+The bridge keeps the vault folder and the documents in step. These rules come from the spikes and from YAOS, an Obsidian sync plugin whose authors wrote down what failed for them.
+
+1. Watcher events only mark a path dirty. One loop per path imports changes, so two writes to one file never race.
+2. The bridge records a hash of every file it writes. A watcher event whose content matches is the bridge's own write and is ignored. Timers are not used for this.
+3. External edits are imported line by line. Character-level diffs mangle text when two people rewrote the same sentence: `Notion went down mid-recorcrashed while I wasng,wice.` Line-level import keeps both sentences.
+4. An external edit is diffed against the version the bridge last wrote to disk, not against the latest document. Otherwise, typing that arrived while an agent was editing the file gets erased. The bridge keeps the last 16 written versions and picks the closest match.
+5. A file that appears with a known `id` at a new path is a rename. A second file with the same `id` is a copy and gets a new `id` written into it. A new file without an `id` gets one.
+6. On start, the bridge compares each file with the hash it last wrote and imports files changed while the app was closed. Not yet tested.
+7. Writing back an exact older version of a file looks like no change. Reverts go through the history view instead.
+
+Agent edits to files go through the same rules as edits from vim or git.
+
+## Offline and reconnect
+
+Both the desktop app and the browser work fully offline, for days if needed. The rule for reconnecting: if two changes can merge without anyone thinking about it, merge them without asking.
+
+| Situation | What happens |
+|---|---|
+| Edits to different paragraphs or different properties | Merge, no notice |
+| Two people add different tags or relations | Both kept, no notice |
+| Two people set the same property differently | Later edit wins. The field and the card show a notice with the other value one click away. |
+| Both sides edited the same section | Merge, then a one-line notice at the top of the file with "Show changes" and "Undo merge" |
+| A file was deleted on one side and edited on the other | The file comes back, with a notice |
+| A rename on one side, a rename on the other | Later rename wins, recorded in history |
+
+The app records the document version before each reconnect merge, which makes "Undo merge" one action. A sidebar marker and a "changes since you were last here" view show what others did, coloured by author.
+
+No product we looked at flags two people setting the same field. Notion, Linear and Figma all let the later write win without saying so.
+
+## History
+
+History is the safety net, so it has to be good:
+
+- Stored on the server and shared by every device, kept for a long time. Text is small.
+- Every change records the device, the person, a timestamp from when it was made (even offline) and a message. Agent edits say so, for example "Claude Code via Nico".
+- Grouped by author and by editing session.
+- Any two versions can be compared.
+- A section, a paragraph or one property can be restored. Restores are new edits, so later work by others stays.
+- Named versions.
+
+In the spike, opening a note as it was at an earlier version took 16 ms.
 
 ## Components
 
-### Desktop App
+### Core library (Rust)
 
-Primary interface for editing and managing knowledge.
+Plain functions with no CRDT types in them:
 
-**Stack:** Tauri, Svelte, Rust, SQLite. Tauri over Electron (smaller binaries, better performance for indexing). Svelte over React (smaller bundle, no virtual DOM). CodeMirror for editing; Yjs for collaboration.
+- `parse(markdown) -> {props, body, links, tasks}`
+- `project(props, body) -> markdown`
+- `diff(old, new) -> line edits`
+- `index_rows(record) -> rows`
+- view query to SQL
 
-**Responsibilities:**
+Each host applies the results to its own Loro documents and runs the SQL. Keeping CRDT types out of the core avoids two WebAssembly modules in the browser each holding a copy of the same document.
 
-- Markdown editing
-- Local vault management
-- Offline support
-- Relational queries (via derived index)
-- Syncing with servers
+### Server (Rust: Axum, tokio, rusqlite, loro)
 
-**Local storage:**
+One binary in two modes:
 
-```
-vault/
-  *.md
-  schemas/
-    core/
-    plugin/
-    userdefined/
+- `single` serves one workspace directory. Self-hosters run it in Docker and reach it however they like, for example over Tailscale. The desktop app runs it locally.
+- `multi` serves many workspaces for the hosted version.
 
-index.db
-```
+It also:
 
-The SQLite database indexes (derived from Markdown):
+- keeps a Markdown copy of each workspace current: a mounted folder for self-hosters, and a git mirror or download for hosted users. This is always on, so web-only users still own plain files.
+- exposes an MCP endpoint with scoped tokens.
 
-- metadata
-- links
-- tags
-- relations
-- blocks (internal, for views; IDs from frontmatter `block_ids`)
+### Web client
 
-**Critical:** On the client, Markdown is the sole source of truth. The index is a derived cache. If `index.db` is deleted, the system rebuilds from `vault/*.md`.
+- Svelte 5 for the UI.
+- CodeMirror 6 with `loro-codemirror` for editing, live cursors and undo. The spike found two bugs in `loro-codemirror`: undo left the editor out of step with the document, and a sync batch containing a property change and a body change dropped the body change. Both fixes are a few lines and should go upstream. Until then the project carries a patched copy.
+- `loro-crdt` using the web build with a separate `.wasm` file, 1.3 MB gzipped.
+- The core library as WebAssembly, and the official SQLite WebAssembly build on OPFS in a worker for the offline index.
+- Large views only render visible rows. A 2,000-row table rendered in full took 429 ms in WebKitGTK and 238 ms in Chromium.
 
-### Collaboration Server
+### Desktop
 
-Optional component enabling realtime editing, shared workspaces, web access.
+A Tauri 2 window running the web client against the local server. The window is thin, so moving to Electron later would be cheap.
 
-**Stack:** Rust, Axum, Yjs websocket, SQLite (Postgres only for non-self-hosted SaaS).
+Before committing to Tauri, repeat the Linux benchmark on Ubuntu 24.04 with Intel graphics. On CachyOS with WebKitGTK 2.54 and NVIDIA it matched Chromium for typing and scrolling, but that is close to the best case.
 
-**Features:** CRDT-based document sync, authentication, permission management. The server does **not replace Markdown storage**; it may use a database for performance.
+Security rules for the desktop:
 
-### Web Client
+- Tauri commands only accept paths inside the vault.
+- A content security policy is set.
+- No user or agent HTML runs in the main window.
 
-Browser interface for reading, editing, collaboration.
+## Hosting
 
-**Stack:** Svelte, CodeMirror, Yjs, WebSocket.
+Self-hosted and hosted run the same code.
 
-**Sync model:** On-demand. Documents sync when opened; no full vault download. Open docs use full CRDT (Yjs) for real-time collaboration. File list and index (Blocks, Links) come from WebSocket (`_meta`, `_blocks` docs) — no local indexing.
+- A workspace is a directory: one SQLite file plus attachments. Exporting a workspace is copying the directory. Deleting one is deleting it.
+- In the hosted version, one node owns each live workspace and holds its documents in memory with a memory budget. Start with one node. Add a placement table and routing by workspace id when one node is not enough.
+- Each workspace's SQLite file is replicated to object storage, with Litestream or with snapshots and log segments written directly.
+- A small Postgres database holds accounts, billing and workspace placement. It holds no notes.
+- Later, each workspace can run in its own container that stops when idle.
 
-### Shared Frontend
+Relay, a collaboration plugin for Obsidian, splits its service the same way: an open-source data server plus a closed service for accounts. That split fits an AGPL project with a paid hosted version.
 
-Tauri desktop app and web client use the **same Svelte source**. One codebase builds for both targets. Shared: components, views, editor, styling. Platform-specific: data layer — Tauri uses Rust IPC (local vault); web uses WebSocket/API (server). Keeps UI consistent across platforms.
+## HTML, plugins and agents
 
-## Tech Choices
+### HTML
 
-| Choice | Rationale |
-|--------|-----------|
-| **Tauri** | Smaller binaries, system webview, Rust backend, better performance. Electron rejected: large bundles, higher RAM. |
-| **Svelte** | Smaller bundle, no virtual DOM. React rejected: Svelte fits lightweight web client; CodeMirror and Yjs work with both. |
-| **CodeMirror** | Modular, collaborative plugins. ProseMirror rejected: more WYSIWYG-focused; CodeMirror better for Markdown-first. |
-| **Yjs** | Mature, fast, works with CodeMirror. Automerge rejected: Yjs has better ecosystem support. |
-| **SQLite** | Zero config, fast, portable, rebuildable. Only a cache — never source of truth. |
-| **WebSocket (sync)** | Low latency for CRDT sync. No HTTP polling. |
+Inline HTML is part of standard Markdown, so the editor allows it. It is cleaned with DOMPurify before rendering.
 
-**Indexing:** pulldown-cmark (Markdown), serde_yaml (frontmatter), notify (file watching). Flow: `filesystem change → indexer → update SQLite`.
+HTML that runs scripts, such as custom widgets, agent-built dashboards and MCP Apps, renders in an `<iframe sandbox="allow-scripts">` without `allow-same-origin`. It gets its own content security policy and talks to the app only through `postMessage`. Claude artifacts, MCP Apps and SilverBullet widgets use the same approach.
 
-## Server Markdown Sync
+Anything essential must read as plain Markdown. Script-driven blocks show as code in other editors.
 
-The server may store data in a database for performance. Additionally, it can offer **optional Markdown sync** for users who want Markdown-backed storage:
+### Plugins
 
-- **Option A: GitHub sync** — Push vault to a GitHub repo (e.g. hourly). Users configure git remote and SSH key.
-- **Option B: Local storage** — Write Markdown to a filesystem path on the server.
+Not before the data model has stopped changing, because a plugin API freezes whatever sits under it. The planned shape follows SilverBullet:
 
-Users choose: DB-only for performance, or DB + Markdown for portability and backup.
+- one small API that the app itself also uses
+- plugin logic in web workers and plugin UI in sandboxed iframes
+- permissions declared in a manifest and checked by the API
+- installed from a git URL pinned to a commit, with no store
 
-## Collaboration Architecture
+### Agents
 
-Sync uses **WebSockets** for low latency. No HTTP polling.
+- **First, an MCP server.** It exposes reading files, querying the index and updating records, with scoped tokens such as read-only or write access to one folder.
+- **On the desktop and on self-hosted setups,** the app can host the user's own agent CLIs (Claude Code, Codex) on the vault through a terminal pane or Zed's Agent Client Protocol. Their file edits go through the file bridge and show in history under the agent's name. The protocol is still changing, so this comes late and sits behind an interface.
+- **In the hosted version,** no agents run on the server. Users connect their own agents through the remote MCP endpoint.
 
-```
-Desktop App
-      │
-      │ WebSocket
-      v
-Sync Server
-      │
-      v
-CRDT Document Store
-      │
-      v
-Markdown Materializer
-      │
-      v
-Markdown Vault (if sync enabled)
-```
+Scheduled agents that keep records up to date are a likely later feature. They need run limits and visible diffs from the start, since runaway cost and agents triggering each other are the main complaints about Notion's version.
 
-### CRDT Persistence
+## Tech choices
 
-**Server storage:** Yjs state in SQLite (doc_id → blob). Use `Y.encodeStateAsUpdate()` / `Y.applyUpdate()`. Persist on each update.
+| Layer | Choice | Why | Rejected |
+|---|---|---|---|
+| Core and server | Rust | One implementation for desktop, server and browser through WebAssembly. Small static binary and low memory per hosted workspace. | Go: weak WebAssembly output and immature CRDT libraries, so the browser would need a second implementation. TypeScript: close second, fastest to build, but higher memory per workspace and weaker history support. |
+| CRDT | Loro 1.19 | Built-in history with author and real timestamps per change, checkout of any version, same Rust code natively and in the browser, memory budgets | Yjs/yrs: more mature editor bindings, weaker history until Yjs 14 is stable. Fallback if Loro fails. Automerge 3: good history, sync tooling centred on JavaScript and unproven for large vaults. |
+| Editor | CodeMirror 6 | Markdown stays text | ProseMirror-style editors make Markdown an export format |
+| Desktop shell | Tauri 2 | Benchmark showed parity with Chromium for typing and scrolling on Linux, 3.4 MB `.deb` against 102 MB | Electron: same Chromium everywhere and stronger isolation for plugins. Fallback if the Ubuntu and Intel test fails. |
+| UI | Svelte 5 | Plugins run in iframes and workers, so the framework does not leak into the plugin API | |
+| Storage | SQLite everywhere, one file per workspace | Isolation by file, simple export, same code for self-host and hosted | Shared Postgres for notes |
+| Protocol | WebSocket | Low latency, one connection per client | |
 
-**Markdown materialization** (if sync enabled): CRDT → Markdown → write to vault. Trigger: (1) explicit save from client, (2) debounced after 30s idle. Y.Text holds the document content; conversion to Markdown is direct.
+## Spikes
 
-### CRDT and Markdown: Known Limitations
+| Spike | Where | Result |
+|---|---|---|
+| Loro merge behaviour | `spikes/loro-offline` | Passed, with two rule changes: line-level import, and time-based resolution for properties |
+| Editor, sync server, file bridge | `spikes/loro-sync` | 29 of 29 checks passed, after fixes for two `loro-codemirror` bugs and for agent edits |
+| Linux webview | `/home/sage/nisaba-spikes/linux-webview` on the CachyOS machine | WebKitGTK matched Chromium for typing and scrolling, 1.5 to 1.8 times slower first render |
 
-- **Materialization:** Cursor positions and ephemeral state are not persisted.
-- **Bidirectional sync:** Edits in Markdown (e.g. from git, external tools) must merge with CRDT state. Conflict resolution is complex.
+Still untested:
 
-### CRDT Bidirectional Sync: Merge UX
+- two browser tabs offline at once
+- Firefox, Safari and mobile browsers
+- files changed while the desktop app is closed
+- file watching on Linux and macOS, case-only renames, moves between folders
+- the Rust server, per-user auth, real networks
+- Tauri on Ubuntu 24.04 with Intel graphics
 
-When Markdown is edited outside the app (git pull, external editor), present an **in-app view** where the user can confirm or reject the external changes before merging into the CRDT state.
+## Prototype status
 
-If server changes arrive while the user is resolving external changes, use a **temp file** to hold one version and prompt the user with a **merge strategy** (e.g. take external, take server, or manual merge).
+The March 2026 prototype in `apps/` and `packages/` was a few days of work. The rebuild replaces its sync layer and data model. The UI components, editor setup and live preview can be reused.
 
-## Query System
+Known problems in the prototype:
 
-Queries operate on the SQLite index (derived from Markdown).
-
-**Most users:** UI only. Filters, groupings, view types. No query writing.
-
-**Power users:** Direct SQLite access. The index lives in `index.db`; power users query with SQL. Plugins can use SQL or an index API. No custom DSL — SQL matches the store.
-
-**Possible views:** tables, kanban, calendar, graph.
-
-## Indexing Pipeline
-
-```
-markdown file
-     ↓
-parser
-     ↓
-block extraction
-     ↓
-metadata extraction
-     ↓
-type resolver (schemas from vault/schemas/{core,plugin,userdefined}/)
-     ↓
-store in SQLite
-```
-
-**Indexed data:** files, links, tags, frontmatter, blocks, relations. Metadata (status, assignee, due, etc.) from frontmatter only; links and tags from body.
-
-**Index schema:** Core table is `blocks`. Views like `tasks` are `SELECT * FROM blocks WHERE type='task'`. Kanban, calendar, etc. query blocks filtered by type and properties.
-
-## Server Database
-
-For sync state (Yjs documents), auth, workspace metadata, permissions.
-
-**Self-hosting:** SQLite. Single file, zero config. Sufficient for typical self-hosted deployments.
-
-**Non-self-hosted / SaaS:** Postgres when running a commercial multi-tenant service. Not needed for self-hosters.
-
-## Deployment
-
-Self-hosting requires Docker:
-
-```bash
-docker-compose up -d
-```
-
-**Services:** app-server, sync-server, database (SQLite; Postgres only for non-self-hosted SaaS).
-
-**Optional:** reverse-proxy, OAuth provider (for teams that want Google/GitHub login).
-
-## Authentication
-
-**Default: self-hosted.** Users and credentials stored in the server's database (SQLite). No external providers. OAuth optional for teams.
-
-## Backup Strategy
-
-Git is **not** part of the editing workflow — only backup.
-
-**Desktop app:** Can run git backup (push vault to remote) on schedule or manual.
-
-**Server (if Markdown sync enabled):** Can also run git backup — push to configured remote (e.g. hourly). Local storage option: write to filesystem path.
-
-Both can run it; user chooses. Backups contain **pure Markdown files** — full portability.
+- **Two write paths.** REST writes bypass the live document, so kanban moves are lost.
+- **Path as identity.** A rename creates a new document.
+- **No saved client state.** Offline edits are discarded on the next open.
+- **Positional `block_ids`.** They were never written, and every non-empty line became a block.
+- **Unsafe preview.** Notes render without sanitising and the Tauri file commands accept any path, so a synced note can read and write files on a collaborator's machine. Do not run it against untrusted notes.

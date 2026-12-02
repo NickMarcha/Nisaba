@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nisaba sync spike</title>
+  <style>
+    body { margin: 0; font: 14px system-ui, sans-serif; color: #1f2328; background: #fff; }
+    header { display: flex; gap: 12px; padding: 8px 12px; border-bottom: 1px solid #d0d7de; }
+    #props { color: #59636e; } #status { margin-left: auto; }
+    #status[data-state=online] { color: #1a7f37; }
+    #status[data-state=offline] { color: #9a6700; }
+    #editor .cm-editor { height: calc(100vh - 37px); }
+    .user1 { --loro-color: #0969da; } .user2 { --loro-color: #cf222e; }
+  </style>
+</head>
+<body>
+  <header><span id="path"></span><span id="props"></span><span id="status" data-state="offline">offline</span></header>
+  <div id="editor"></div>
+  <script type="module" src="/bundle.js"></script>
+</body>
+</html>

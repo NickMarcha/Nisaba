@@ -1,0 +1,6 @@
+node_modules/
+tmp/
+data/
+vault/
+public/bundle.js
+results.json
