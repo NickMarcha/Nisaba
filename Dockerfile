@@ -18,28 +18,23 @@ COPY packages packages
 COPY apps/web apps/web
 RUN npm run build --workspace @nisaba/web
 
-# --- sync server ---
+# --- server ---
 FROM rust:1-bookworm AS server
-WORKDIR /src/apps/sync-server
-COPY apps/sync-server/Cargo.toml apps/sync-server/Cargo.lock ./
-COPY apps/sync-server/src src
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/apps/sync-server/target \
-    cargo build --release --locked \
- && cp target/release/nisaba-sync-server /usr/local/bin/
+WORKDIR /src
+COPY crates/nisaba-core crates/nisaba-core
+COPY crates/nisaba-server/Cargo.toml crates/nisaba-server/Cargo.lock crates/nisaba-server/
+COPY crates/nisaba-server/src crates/nisaba-server/src
+WORKDIR /src/crates/nisaba-server
+RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/src/crates/nisaba-server/target     cargo build --release --locked --bin nisaba-server  && cp target/release/nisaba-server /usr/local/bin/
 
 # --- runtime ---
 FROM debian:bookworm-slim
-RUN useradd --system --uid 10001 --home-dir /data nisaba \
- && mkdir /data && chown nisaba:nisaba /data
-COPY --from=server /usr/local/bin/nisaba-sync-server /usr/local/bin/nisaba-sync-server
+RUN useradd --system --uid 10001 --home-dir /data nisaba  && mkdir /data && chown nisaba:nisaba /data
+COPY --from=server /usr/local/bin/nisaba-server /usr/local/bin/nisaba-server
 COPY --from=web /src/apps/web/dist /app/web
-ENV NISABA_SYNC_ADDR=0.0.0.0:8765 \
-    NISABA_SYNC_DB=/data/sync.db \
-    NISABA_WEB_DIR=/app/web \
-    RUST_LOG=nisaba_sync_server=info
+ENV NISABA_ADDR=0.0.0.0:8765     NISABA_DATA_DIR=/data     NISABA_WEB_DIR=/app/web     RUST_LOG=nisaba_server=info
 USER nisaba
 VOLUME /data
 EXPOSE 8765
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["nisaba-sync-server", "healthcheck"]
-ENTRYPOINT ["nisaba-sync-server"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["nisaba-server", "healthcheck"]
+ENTRYPOINT ["nisaba-server"]

@@ -19,14 +19,24 @@ Nisaba aims to combine both: Markdown portability, local-first editing, realtime
 
 ## Status
 
-Planning a rebuild (December 2026). The code in `apps/` and `packages/` is the March 2026 prototype described below. Its sync layer and data model are being replaced; see [Architecture](docs/architecture.md) and [Roadmap](docs/roadmap.md). The prototype's sync is unreliable (see the architecture doc), so keep backups of anything you put in it.
+Rebuilding (December 2026); see [Architecture](docs/architecture.md) and [Roadmap](docs/roadmap.md). The new sync server is in `crates/nisaba-server`, and the web client in `apps/web` now runs on it. The desktop app and `apps/sync-server` are still the March 2026 prototype described below. Its sync is unreliable, so keep backups of anything you put in it.
 
 ## Prototype features
 
 - **Desktop (Tauri):** Open a vault folder, tree file list, Markdown editor (raw/edit/split/read), Blocks and Links views, rename and create notes. Sync indicator for unsynced files. File watcher and close handler.
-- **Web:** Connect to sync server, tree file list, Notes/Blocks/Links tabs, editor with real-time sync. No local vault — data from server.
 - **Sync server:** Yjs WebSocket, SQLite persistence. `GET/PUT /api/files`. CORS for web client.
 - **Relationships:** Wikilink autocomplete, frontmatter relations, Links view (outbound + backlinks).
+
+## Web client (rebuild)
+
+`apps/web` talks to `crates/nisaba-server` over its sync protocol. Each note is a Loro document, and the server writes it out as a `.md` file.
+
+- File tree from the vault manifest. Create, rename (a rename takes a path, so it also moves between folders) and delete notes.
+- CodeMirror editor with live preview, plus source, split and read modes. Other people's cursors show with their name. Undo only undoes your own typing.
+- A properties form for the frontmatter.
+- Works offline. A service worker caches the app and IndexedDB keeps the notes. Edits made offline are sent on reconnect, and a reload while offline keeps them.
+- One tab per browser edits. Other tabs for the same server are read-only, show changes as they arrive, and can take over with "Edit in this tab".
+- Table, kanban and calendar views are not back yet. They come with the offline index (Phase 2, steps 3 and 4).
 
 ## Core Principles
 
@@ -40,12 +50,34 @@ Planning a rebuild (December 2026). The code in `apps/` and `packages/` is the M
 
 ```bash
 npm install
-npm run dev:sync    # Sync server (run first for collaboration)
-npm run dev:desktop # Tauri desktop app
-npm run dev:web     # Web client
+npm run dev:server  # New sync server (crates/nisaba-server) on port 8765, for the web client
+npm run dev:web     # Web client on http://localhost:5173
+npm run dev:sync    # Prototype sync server (apps/sync-server), for the desktop app
+npm run dev:desktop # Tauri desktop app (prototype)
 ```
 
-Run the sync server before desktop or web if you want real-time collaboration.
+To try the web client on a folder of notes, run the server in vault mode, then open http://localhost:5173/#token=dev:
+
+```bash
+cd crates/nisaba-server
+NISABA_VAULT_DIR=~/Notes NISABA_TOKEN=dev cargo run
+```
+
+To serve the built web client from the server, as a deployment does, then open http://localhost:8765/#token=dev:
+
+```bash
+npm run build:web
+cd crates/nisaba-server
+NISABA_WEB_DIR=../../apps/web/dist NISABA_TOKEN=dev cargo run --release
+```
+
+The service worker only runs in a production build. Browsers only allow it, and the Web Locks API behind the one-writing-tab rule, on `https://` or `localhost`. Over plain `http://` from another host every tab writes, as before.
+
+End-to-end tests for the web client build the server and the client, start the server in vault mode on a temporary folder, and drive headless browsers (Edge on Windows, Chrome elsewhere; `BROWSER=<channel>` picks another). The checks are listed at the top of `apps/web/tests/run.ts`.
+
+```bash
+npm run test:web
+```
 
 ## Project structure
 
@@ -53,8 +85,11 @@ Run the sync server before desktop or web if you want real-time collaboration.
 nisaba/
   apps/
     desktop/       # Tauri + Svelte (local vault, Rust backend)
-    web/           # Svelte (connects to sync server)
-    sync-server/   # Rust, Axum, WebSocket (CRDT sync)
+    web/           # Svelte web client on Loro (talks to crates/nisaba-server)
+    sync-server/   # Prototype sync server (Yjs), used by the desktop app until Phase 3
+  crates/
+    nisaba-core/   # Rust core: parse, project, diff, index rows (native and WebAssembly)
+    nisaba-server/ # Rust sync server: Loro docs, SQLite per workspace, vault mode
   packages/
     core/          # Shared types (blocks, relations)
     ui/            # Shared Svelte components

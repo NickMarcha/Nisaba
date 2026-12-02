@@ -1,519 +1,368 @@
 <script lang="ts">
-  import * as Y from 'yjs';
-  import {
-    AppLayout,
-    Sidebar,
-    EditorPane,
-    Editor,
-    EditorSync,
-    BlocksViewContainer,
-    LinksView,
-    Placeholder,
-    type IndexedBlock,
-    type IndexedLink,
-  } from '@nisaba/ui';
-  import {
-    getServerUrl,
-    setServerUrl,
-    saveFile,
-    createSyncDataLayer,
-  } from './dataLayer';
-  import { connectSync, connectMeta, connectBlocks, whenSynced } from './sync';
-  import { createLogger } from '@nisaba/logger';
+  import type { LoroDoc } from 'loro-crdt';
+  import Placeholder from '@nisaba/ui/Placeholder.svelte';
+  import logo from '@nisaba/ui/lib/nisaba-logo.svg?url';
+  import NoteList from './components/NoteList.svelte';
+  import NoteEditor from './components/NoteEditor.svelte';
+  import PropertiesPanel from './components/PropertiesPanel.svelte';
+  import type { Session } from './session.ts';
+  import type { Mode } from './types.ts';
+  import { colorClassFor, getName, getServerUrl, setName, setServerUrl, type ServerSettings } from './settings.ts';
 
-  const log = createLogger('App');
+  let { session, server, onRequestWrite }: { session: Session; server: ServerSettings; onRequestWrite: () => void } = $props();
 
-  let serverUrl = $state(getServerUrl());
-  let files = $state<string[]>([]);
-  let blocks = $state<IndexedBlock[]>([]);
-  let links = $state<IndexedLink[]>([]);
-  let selectedPath = $state<string | null>(null);
-  let content = $state('');
-  let editorContent = $state('');
-  let loading = $state(false);
+  // main.ts mounts a new App for every session, so these never change.
+  // svelte-ignore state_referenced_locally
+  const client = session.client;
+  // svelte-ignore state_referenced_locally
+  const vault = session.vault;
+  const readOnly = client.readOnly;
+  const MODE_KEY = 'nisaba-web-editor-mode';
+
+  let files = $state(vault.files());
+  let status = $state(client.status);
+  let statusDetail = $state(client.statusDetail);
+  let pending = $state(client.pending);
+  let online = $state(navigator.onLine);
+  let selectedId = $state<string | null>(idFromHash());
+  let doc = $state.raw<LoroDoc | null>(null);
+  let docId = $state<string | null>(null);
+  let mode = $state<Mode>((localStorage.getItem(MODE_KEY) as Mode) || 'edit');
+  let section = $state<'notes' | 'views'>('notes');
   let error = $state<string | null>(null);
-  let viewMode = $state<'notes' | 'blocks' | 'links'>('notes');
-  let blockTypeFilter = $state('');
-  let editorMode = $state<'raw' | 'edit' | 'split' | 'read'>('edit');
-  let editorRef = $state<Editor | InstanceType<typeof EditorSync> | null>(null);
-  let contextMenu = $state<{ x: number; y: number; path: string | null } | null>(null);
-  let syncDoc = $state<Y.Doc | null>(null);
-  let syncProvider = $state<ReturnType<typeof connectSync> | null>(null);
-  let metaProvider = $state<ReturnType<typeof connectMeta>['provider'] | null>(null);
-  let metaYdoc = $state<Y.Doc | null>(null);
-  let blocksProvider = $state<ReturnType<typeof connectBlocks>['provider'] | null>(null);
-  let blocksYdoc = $state<Y.Doc | null>(null);
-  let blocksColumns = $state<string[]>(['content', 'status', 'due']);
-  let blocksViewType = $state<'table' | 'kanban' | 'calendar'>('table');
-  let blocksGroupBy = $state('status');
-  let blocksDateProperty = $state('due');
-  let schemas = $state<Record<string, { properties?: Record<string, { options?: string[] }> }>>({});
-  let schemaNames = $state<string[]>(['task', 'note', 'topic', 'project', 'person']);
+  let serverInput = $state(getServerUrl());
+  let nameInput = $state(getName());
+  let seenListed = $state(false);
+  const user = { name: getName(), colorClassName: colorClassFor(getName()) };
 
-  const dataLayer = $derived(
-    createSyncDataLayer(() => blocks, () => links, () => files)
-  );
+  function idFromHash(): string | null {
+    const m = location.hash.match(/note=([^&]+)/);
+    return m ? decodeURIComponent(m[1]) : null;
+  }
 
-  const schemaOptionsForGroupBy = $derived.by(() => {
-    const opts: Record<string, string[]> = {};
-    for (const [, schema] of Object.entries(schemas)) {
-      for (const [prop, def] of Object.entries(schema?.properties ?? {})) {
-        if (def?.options?.length) opts[prop] = def.options;
-      }
-    }
-    return opts;
-  });
+  function select(id: string | null) {
+    selectedId = id;
+    seenListed = false;
+    section = 'notes';
+    history.replaceState(null, '', id ? `#note=${encodeURIComponent(id)}` : location.pathname + location.search);
+  }
 
   $effect(() => {
-    if (!serverUrl.trim()) disconnect();
+    const offs = [
+      vault.onFilesChange(() => (files = vault.files())),
+      client.onStatus(() => {
+        status = client.status;
+        statusDetail = client.statusDetail;
+      }),
+      client.onPending(() => (pending = client.pending)),
+      client.onReplaced((from, to) => {
+        if (selectedId === from) select(to);
+      }),
+    ];
+    const net = () => (online = navigator.onLine);
+    addEventListener('online', net);
+    addEventListener('offline', net);
+    return () => {
+      offs.forEach((off) => off());
+      removeEventListener('online', net);
+      removeEventListener('offline', net);
+    };
   });
 
-  async function connect() {
-    if (!serverUrl.trim()) return;
-    loading = true;
-    error = null;
-    try {
-      setServerUrl(serverUrl);
-      metaProvider?.destroy();
-      metaYdoc?.destroy();
-      blocksProvider?.destroy();
-      blocksYdoc?.destroy();
-      const { provider: metaProv, ydoc: metaY } = connectMeta((f) => (files = f));
-      metaProvider = metaProv;
-      metaYdoc = metaY;
-      await whenSynced(metaProv);
-      const { provider: blocksProv, ydoc: blocksY } = connectBlocks((b, l) => {
-        blocks = b;
-        links = l;
-      });
-      blocksProvider = blocksProv;
-      blocksYdoc = blocksY;
-      await whenSynced(blocksProv);
-      selectedPath = null;
-      content = '';
-      log.info('connect', { files: files.length, blocks: blocks.length });
-    } catch (e) {
-      error = String(e);
-      log.error('connect failed', { serverUrl, error: String(e) });
-      files = [];
-      blocks = [];
-      links = [];
-    } finally {
-      loading = false;
+  // Open the selected note's doc.
+  $effect(() => {
+    const id = selectedId;
+    if (!id) {
+      doc = null;
+      docId = null;
+      return;
     }
-  }
-
-  function disconnect() {
-    metaProvider?.destroy();
-    metaProvider = null;
-    metaYdoc?.destroy();
-    metaYdoc = null;
-    blocksProvider?.destroy();
-    blocksProvider = null;
-    blocksYdoc?.destroy();
-    blocksYdoc = null;
-    syncProvider?.destroy();
-    syncProvider = null;
-    syncDoc?.destroy();
-    syncDoc = null;
-    files = [];
-    blocks = [];
-    links = [];
-    selectedPath = null;
-    content = '';
-  }
-
-  async function selectFile(path: string) {
-    if (selectedPath) {
-      const currentContent = editorRef?.getContent?.() ?? editorContent;
-      if (currentContent !== content) {
-        await saveFile(selectedPath, currentContent);
-      }
-    }
-    if (syncProvider) {
-      syncProvider.destroy();
-      syncProvider = null;
-    }
-    if (syncDoc) {
-      syncDoc.destroy();
-      syncDoc = null;
-    }
-
-    loading = true;
-    error = null;
-    selectedPath = path;
-    content = '';
-    editorContent = '';
-    try {
-      // Connect directly to sync; server sends state on connect. Avoids REST + sync
-      // both loading content (which caused 3–4 visible updates on first open).
-      const ydoc = new Y.Doc();
-      const provider = connectSync(path, ydoc);
-      syncDoc = ydoc;
-      syncProvider = provider;
-      // Wait for initial sync so we have content before showing editor
-      await whenSynced(provider);
-      content = ydoc.getText('content').toString();
-      editorContent = content;
-      log.info('selectFile', { path });
-    } catch (e) {
-      error = String(e);
-      log.error('selectFile failed', { path, error: String(e) });
-      content = '';
-      editorContent = '';
-    } finally {
-      loading = false;
-    }
-  }
-
-  async function saveFileHandler(value: string) {
-    if (!selectedPath) return;
-    content = value;
-    editorContent = value;
-    // When sync is active, server receives updates via WebSocket; no need to PUT.
-    if (syncProvider) return;
-    try {
-      await saveFile(selectedPath, value);
-      error = null;
-    } catch (e) {
-      error = String(e);
-    }
-  }
-
-  function resolveTargetToPath(target: string): string | null {
-    if (files.includes(target)) return target;
-    const norm = (p: string) => p.replace(/\\/g, '/').replace(/\.md$/i, '');
-    const targetNorm = target.replace(/\\/g, '/');
-    for (const f of files) {
-      const fn = norm(f);
-      if (fn === targetNorm || fn.endsWith('/' + targetNorm)) return f;
-    }
-    const withExt = targetNorm + (targetNorm.endsWith('.md') ? '' : '.md');
-    for (const f of files) {
-      if (f.replace(/\\/g, '/').endsWith(withExt)) return f;
-    }
-    return null;
-  }
-
-  function fileName(path: string): string {
-    return path.replace(/\\/g, '/').split('/').pop() ?? path;
-  }
-
-  async function createNote() {
-    if (!serverUrl.trim()) return;
-    const exists = (name: string) => files.includes(name) || files.some((f) => f.endsWith('/' + name));
-    let name = 'untitled.md';
-    let n = 1;
-    while (exists(name)) {
-      name = `untitled-${n}.md`;
-      n++;
-    }
-    try {
-      await saveFile(name, '# Untitled\n\n');
-      if (!files.includes(name)) files = [...files, name].sort();
-      await selectFile(name);
-    } catch (e) {
-      error = String(e);
-    }
-  }
-
-  async function saveBeforeModeChange() {
-    const c = editorRef?.getContent?.() ?? editorContent;
-    if (c !== content && selectedPath) await saveFileHandler(c);
-  }
-
-  async function handlePropertyEdit(block: IndexedBlock, key: string, value: string) {
-    try {
-      await dataLayer.updateBlockProperty(block.file_path, key, value);
-    } catch (e) {
-      error = String(e);
-    }
-  }
-
-  async function handleBlockMove(block: IndexedBlock, newValue: string) {
-    if (!blocksGroupBy) return;
-    try {
-      await dataLayer.updateBlockProperty(block.file_path, blocksGroupBy, newValue);
-    } catch (e) {
-      error = String(e);
-    }
-  }
-
-  const blocksFiltered = $derived(
-    blockTypeFilter ? blocks.filter((b) => b.block_type === blockTypeFilter) : blocks
-  );
-
-  function loadBlocks() {
-    // Blocks come from connectBlocks; server rebuilds after doc updates
-  }
-
-  async function loadViewConfig() {
-    const config = await dataLayer.loadViewConfig();
-    if (config?.blocks) {
-      if (config.blocks.columns) blocksColumns = config.blocks.columns;
-      if (config.blocks.viewType) blocksViewType = config.blocks.viewType;
-      if (config.blocks.groupBy) blocksGroupBy = config.blocks.groupBy;
-      if (config.blocks.dateProperty) blocksDateProperty = config.blocks.dateProperty;
-    }
-  }
-
-  async function saveViewConfig() {
-    await dataLayer.saveViewConfig({
-      blocks: {
-        columns: blocksColumns,
-        viewType: blocksViewType,
-        groupBy: blocksGroupBy,
-        dateProperty: blocksDateProperty,
+    let cancelled = false;
+    vault.open(id).then(
+      (d) => {
+        if (cancelled) return;
+        doc = d;
+        docId = id;
       },
-    });
-  }
+      (e) => (error = String(e)),
+    );
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  const selectedPath = $derived(files.find((f) => f.id === selectedId)?.path ?? null);
+  const paths = $derived(files.map((f) => f.path));
+
+  // A note deleted elsewhere closes here.
+  $effect(() => {
+    if (selectedPath) seenListed = true;
+    else if (seenListed && selectedId) select(null);
+  });
 
   $effect(() => {
-    if (serverUrl.trim()) loadViewConfig();
+    localStorage.setItem(MODE_KEY, mode);
+  });
+
+  function attempt<T>(fn: () => T): T | undefined {
+    try {
+      const r = fn();
+      error = null;
+      return r;
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+      return undefined;
+    }
+  }
+
+  function createNote() {
+    const made = attempt(() => vault.create());
+    if (made) select(made.id);
+  }
+
+  function rename(id: string, path: string): string | null {
+    try {
+      vault.rename(id, path);
+      return null;
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  async function remove(id: string) {
+    try {
+      await vault.remove(id);
+      if (selectedId === id) select(null);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  function connect() {
+    setServerUrl(serverInput);
+    location.reload();
+  }
+
+  const statusText = $derived.by(() => {
+    if (status === 'unauthorized') return 'Wrong or missing token';
+    if (status === 'failed') return statusDetail || 'The server refused the connection';
+    const unsent = pending === 1 ? '1 note not sent yet' : `${pending} notes not sent yet`;
+    if (status === 'online') return pending && !readOnly ? `Online, ${unsent}` : 'Online';
+    if (status === 'connecting') return 'Connecting';
+    const base = online ? 'Cannot reach the server' : 'Offline';
+    return pending && !readOnly ? `${base}, ${unsent}` : base;
   });
 </script>
 
-<AppLayout {error}>
-  {#snippet sidebar()}
-    <Sidebar
-      files={files}
-      selectedPath={selectedPath}
-      {viewMode}
-      {loading}
-      {blockTypeFilter}
-      {blocks}
-      renamingPath={null}
-      renameValue=""
-      {contextMenu}
-      treeView={true}
-      pathToRelative={(p) => p}
-      onSelectFile={selectFile}
-      onSelectBlock={(block) => selectFile(block.file_path)}
-      onRename={() => {}}
-      onRenameClick={() => {}}
-      onCreateNote={createNote}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        const target = e.target as HTMLElement;
-        const path = target.closest('[data-path]')?.getAttribute('data-path');
-        contextMenu = { x: e.clientX, y: e.clientY, path: path ?? null };
-      }}
-      onViewModeChange={(m) => (viewMode = m)}
-      onBlockTypeFilterChange={() => {}}
-      onRenameBlur={() => {}}
-      onContextMenuClose={() => (contextMenu = null)}
-      {fileName}
-    >
-      {#snippet header()}
-        <span></span>
-      {/snippet}
-      {#snippet syncRow()}
-        <div class="server-row">
-          <input
-            type="text"
-            class="server-input"
-            placeholder="Server: https://host?token=..."
-            bind:value={serverUrl}
-            onblur={() => setServerUrl(serverUrl)}
-          />
-          <button class="connect-btn" onclick={connect} disabled={loading}>
-            Connect
-          </button>
-        </div>
-      {/snippet}
-    </Sidebar>
-  {/snippet}
-  {#snippet main()}
-    {#if viewMode === 'links'}
-      <LinksView
-        {links}
-        focusPath={selectedPath}
-        {loading}
-        onLinkClick={(pathOrTarget) => {
-          const resolved = resolveTargetToPath(pathOrTarget) ?? pathOrTarget;
-          viewMode = 'notes';
-          selectFile(resolved);
-        }}
-        {fileName}
-      />
-    {:else if viewMode === 'blocks' && selectedPath}
-      <div class="split-view">
-        <div class="split-pane blocks-pane">
-          <BlocksViewContainer
-            blocks={blocksFiltered}
-            {blockTypeFilter}
-            viewType={blocksViewType}
-            columns={blocksColumns}
-            groupBy={blocksGroupBy}
-            dateProperty={blocksDateProperty}
-            {schemaNames}
-            schemaOptions={schemaOptionsForGroupBy}
-            schema={schemas}
-            {loading}
-            onBlockClick={(block) => selectFile(block.file_path)}
-            onBlockTypeFilterChange={loadBlocks}
-            onBlockMove={handleBlockMove}
-            onPropertyEdit={handlePropertyEdit}
-            onViewTypeChange={(t) => {
-              blocksViewType = t;
-              saveViewConfig();
-            }}
-            onSaveViewConfig={saveViewConfig}
-            {fileName}
-          />
-        </div>
-        <div class="split-pane editor-pane">
-          <EditorPane
-            {editorMode}
-            {selectedPath}
-            onModeChange={(m) => (editorMode = m)}
-            onSaveBeforeModeChange={saveBeforeModeChange}
-            getEditorContent={() => editorRef?.getContent?.() ?? editorContent}
-          >
-            {#snippet children()}
-              {#if syncDoc && syncProvider}
-                <EditorSync
-                  bind:this={editorRef}
-                  ydoc={syncDoc}
-                  provider={syncProvider}
-                  initialContent={content}
-                  onSave={saveFileHandler}
-                  onContentChange={(v) => (editorContent = v)}
-                  debounceMs={2000}
-                  mode={editorMode}
-                  completionFiles={files}
-                  schema={schemas}
-                />
-              {:else}
-                <Editor
-                  bind:this={editorRef}
-                  content={content}
-                  onSave={saveFileHandler}
-                  onContentChange={(v) => (editorContent = v)}
-                  debounceMs={2000}
-                  mode={editorMode}
-                  completionFiles={files}
-                  schema={schemas}
-                />
-              {/if}
-            {/snippet}
-          </EditorPane>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <img src={logo} alt="" />
+      <span>Nisaba</span>
+    </div>
+    <form class="server" onsubmit={(e) => { e.preventDefault(); connect(); }}>
+      <input type="text" bind:value={serverInput} placeholder="Server, e.g. https://host#token=..." aria-label="Server address" />
+      <button type="submit">Connect</button>
+    </form>
+    <div class="actions">
+      <button class="new" onclick={createNote} disabled={readOnly} data-testid="new-note">New note</button>
+    </div>
+    <div class="tabs" role="tablist">
+      <button role="tab" aria-selected={section === 'notes'} class:active={section === 'notes'} onclick={() => (section = 'notes')}>Notes</button>
+      <button role="tab" aria-selected={section === 'views'} class:active={section === 'views'} onclick={() => (section = 'views')}>Views</button>
+    </div>
+    <NoteList {files} {selectedId} {readOnly} onSelect={select} onRename={rename} onDelete={remove} />
+    <footer>
+      <div class="status" data-testid="status" data-status={status}>{statusText}</div>
+      <label class="name">
+        <span>Your name</span>
+        <input bind:value={nameInput} onchange={() => setName(nameInput)} title="Shown next to your cursor. Applies after a reload." />
+      </label>
+    </footer>
+  </aside>
+
+  <main>
+    {#if readOnly}
+      <div class="notice" data-testid="readonly-notice">
+        <span>Nisaba is open in another tab of this browser, which does the editing. This tab is read-only and shows changes as they arrive.</span>
+        <button onclick={onRequestWrite} data-testid="edit-here">Edit in this tab</button>
+      </div>
+    {/if}
+    {#if error}
+      <div class="notice error">
+        <span>{error}</span>
+        <button onclick={() => (error = null)}>Dismiss</button>
+      </div>
+    {/if}
+
+    {#if section === 'views'}
+      <Placeholder message="Table, kanban and calendar views are coming back. They will run on the offline index (roadmap, Phase 2 steps 3 and 4)." />
+    {:else if status === 'unauthorized' && files.length === 0}
+      <Placeholder message="The server refused the token. Open the page with #token=... or enter the address with its token in the sidebar." />
+    {:else if doc && docId && selectedId === docId}
+      <div class="toolbar">
+        <span class="path" data-testid="note-path">{selectedPath ?? 'Not in the file list yet'}</span>
+        <div class="modes" role="group" aria-label="View">
+          {#each [['edit', 'Edit'], ['source', 'Source'], ['split', 'Split'], ['read', 'Read']] as [m, label] (m)}
+            <button class:active={mode === m} aria-pressed={mode === m} onclick={() => (mode = m as Mode)}>{label}</button>
+          {/each}
         </div>
       </div>
-    {:else if viewMode === 'blocks'}
-      <BlocksViewContainer
-        blocks={blocksFiltered}
-        {blockTypeFilter}
-        viewType={blocksViewType}
-        columns={blocksColumns}
-        groupBy={blocksGroupBy}
-        dateProperty={blocksDateProperty}
-        {schemaNames}
-        schemaOptions={schemaOptionsForGroupBy}
-        schema={schemas}
-        {loading}
-        onBlockClick={(block) => selectFile(block.file_path)}
-        onBlockTypeFilterChange={loadBlocks}
-        onBlockMove={handleBlockMove}
-        onPropertyEdit={handlePropertyEdit}
-        onViewTypeChange={(t) => {
-          blocksViewType = t;
-          saveViewConfig();
-        }}
-        onSaveViewConfig={saveViewConfig}
-        {fileName}
-      />
-    {:else if selectedPath}
-      <EditorPane
-        {editorMode}
-        {selectedPath}
-        onModeChange={(m) => (editorMode = m)}
-        onSaveBeforeModeChange={saveBeforeModeChange}
-        getEditorContent={() => editorRef?.getContent?.() ?? editorContent}
-      >
-        {#snippet children()}
-          {#if syncDoc && syncProvider}
-            <EditorSync
-              bind:this={editorRef}
-              ydoc={syncDoc}
-              provider={syncProvider}
-              initialContent={content}
-              onSave={saveFileHandler}
-              onContentChange={(v) => (editorContent = v)}
-              debounceMs={2000}
-              mode={editorMode}
-              completionFiles={files}
-            />
-          {:else}
-            <Editor
-              bind:this={editorRef}
-              content={content}
-              onSave={saveFileHandler}
-              onContentChange={(v) => (editorContent = v)}
-              debounceMs={2000}
-              mode={editorMode}
-              completionFiles={files}
-            />
-          {/if}
-        {/snippet}
-      </EditorPane>
+      {#key docId}
+        <PropertiesPanel {doc} {vault} {readOnly} />
+        <NoteEditor {doc} id={docId} {client} {readOnly} {mode} {user} files={paths} />
+      {/key}
     {:else}
-      <Placeholder
-        message={serverUrl.trim() && files.length > 0 ? 'Select a note or create one' : 'Enter server URL and click Connect'}
-      />
+      <Placeholder message={files.length ? 'Select a note or create one' : readOnly ? 'No notes yet' : 'No notes yet. Create one with New note.'} />
     {/if}
-  {/snippet}
-</AppLayout>
+  </main>
+</div>
 
 <style>
-  .server-row {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-    min-width: 0;
+  :global(body) {
+    margin: 0;
+    background: #0f0f0f;
+    color: #e2e8f0;
   }
 
-  .server-input {
+  .app {
+    display: flex;
+    height: 100vh;
+    font-family: system-ui, sans-serif;
+    font-size: 14px;
+  }
+
+  .sidebar {
+    width: 248px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    background: #1a1a1a;
+    border-right: 1px solid #2a2a2a;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 16px;
+    font-weight: 600;
+    color: #f5f5f5;
+    border-bottom: 1px solid #2a2a2a;
+  }
+
+  .brand img {
+    width: 24px;
+    height: 24px;
+  }
+
+  .server {
+    display: flex;
+    gap: 6px;
+    padding: 8px 12px;
+    border-bottom: 1px solid #2a2a2a;
+  }
+
+  .server input,
+  .name input {
     flex: 1;
     min-width: 0;
-    padding: 6px 8px;
+    padding: 5px 8px;
+    font: inherit;
     font-size: 12px;
-    background: #252525;
     color: #a1a1aa;
+    background: #252525;
     border: 1px solid #3a3a3a;
     border-radius: 4px;
   }
 
-  .server-input::placeholder {
-    color: #52525b;
-  }
-
-  .connect-btn {
-    padding: 6px 12px;
-    font-size: 13px;
-    background: #2a2a2a;
+  button {
+    padding: 5px 10px;
+    font: inherit;
+    font-size: 12px;
     color: #e2e8f0;
+    background: #2a2a2a;
     border: 1px solid #3a3a3a;
     border-radius: 6px;
     cursor: pointer;
   }
 
-  .connect-btn:hover:not(:disabled) {
+  button:hover:not(:disabled) {
     background: #333;
   }
 
-  .connect-btn:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
+  button:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 
-  .split-view {
-    flex: 1;
+  .actions {
+    padding: 8px 12px 0;
+  }
+
+  .actions .new {
+    width: 100%;
+    font-size: 13px;
+  }
+
+  .tabs {
     display: flex;
-    overflow: hidden;
+    gap: 16px;
+    padding: 0 12px;
+    margin-top: 8px;
+    border-bottom: 1px solid #2a2a2a;
   }
 
-  .split-pane {
+  .tabs button {
+    padding: 6px 0;
+    font-size: 13px;
+    color: #a1a1aa;
+    background: none;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+  }
+
+  .tabs button:hover {
+    background: none;
+    color: #f5f5f5;
+  }
+
+  .tabs button.active {
+    color: #f5f5f5;
+    border-bottom-color: #a1a1aa;
+  }
+
+  footer {
+    padding: 8px 12px;
+    border-top: 1px solid #2a2a2a;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+  }
+
+  .status {
+    color: #a1a1aa;
+  }
+
+  .status[data-status='online'] {
+    color: #57ab5a;
+  }
+
+  .status[data-status='unauthorized'],
+  .status[data-status='failed'] {
+    color: #f87171;
+  }
+
+  .name {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #71717a;
+  }
+
+  main {
     flex: 1;
     min-width: 0;
     display: flex;
@@ -521,7 +370,70 @@
     overflow: hidden;
   }
 
-  .split-pane.blocks-pane {
-    border-right: 1px solid #2a2a2a;
+  .notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 16px;
+    font-size: 13px;
+    color: #e2e8f0;
+    background: #1f1d16;
+    border-bottom: 1px solid #3a3424;
   }
+
+  .notice.error {
+    color: #f87171;
+    background: #2a1515;
+    border-bottom-color: #3f1f1f;
+  }
+
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 16px;
+    border-bottom: 1px solid #2a2a2a;
+  }
+
+  .path {
+    color: #a1a1aa;
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .modes {
+    display: flex;
+    gap: 4px;
+  }
+
+  .modes button {
+    color: #a1a1aa;
+    background: #1a1a1a;
+    border-color: #2a2a2a;
+    border-radius: 4px;
+  }
+
+  .modes button.active {
+    color: #f5f5f5;
+    background: #2a2a2a;
+  }
+
+  /* Remote cursors (loro-codemirror sets .loro-cursor and the colour class). */
+  :global(.loro-cursor.peer-0), :global(.loro-cursor.peer-0::before) { background-color: #d4a72c; }
+  :global(.loro-cursor.peer-1), :global(.loro-cursor.peer-1::before) { background-color: #57ab5a; }
+  :global(.loro-cursor.peer-2), :global(.loro-cursor.peer-2::before) { background-color: #e5534b; }
+  :global(.loro-cursor.peer-3), :global(.loro-cursor.peer-3::before) { background-color: #986ee2; }
+  :global(.loro-cursor.peer-4), :global(.loro-cursor.peer-4::before) { background-color: #39c5cf; }
+  :global(.loro-cursor.peer-5), :global(.loro-cursor.peer-5::before) { background-color: #dd7c3b; }
+  :global(.loro-cursor::before) { color: #0f0f0f; }
+  :global(.loro-selection.peer-0) { background-color: #d4a72c55; }
+  :global(.loro-selection.peer-1) { background-color: #57ab5a55; }
+  :global(.loro-selection.peer-2) { background-color: #e5534b55; }
+  :global(.loro-selection.peer-3) { background-color: #986ee255; }
+  :global(.loro-selection.peer-4) { background-color: #39c5cf55; }
+  :global(.loro-selection.peer-5) { background-color: #dd7c3b55; }
 </style>

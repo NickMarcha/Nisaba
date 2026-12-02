@@ -20,7 +20,7 @@ Routes:
 - `POST /api/vault/deletes`: in vault mode, `{"action": "confirm"}` or `{"action": "restore"}` for held-back deletes, behind the token
 - `/api/upstream/status`: with [upstream sync](#upstream-sync), the state of the link, behind the token (404 otherwise)
 - `/healthz`: `ok`, no token
-- everything else: the web client from `NISABA_WEB_DIR`, if set, with the same content security policy as the prototype server
+- everything else: the web client from `NISABA_WEB_DIR`, if set, with the prototype server's content security policy plus `'wasm-unsafe-eval'`, which the client needs to run Loro as WebAssembly
 
 ## Configuration
 

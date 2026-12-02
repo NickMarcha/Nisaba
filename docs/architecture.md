@@ -137,7 +137,7 @@ Clients authenticate with a token. Hosted workspaces need per-user tokens and pe
 
 - **Server.** One SQLite file per workspace holds the update log, document snapshots, the manifest and permissions. A background job compacts the update log into snapshots and keeps history according to the retention setting.
 - **Desktop.** Documents are stored in the app data folder, next to but outside the vault.
-- **Browser.** Documents are stored in IndexedDB. Two tabs offline at once is not handled yet. The likely fix is one writing tab per origin, coordinated with the Web Locks API.
+- **Browser.** Documents are stored in IndexedDB, one database per server and workspace. One tab per browser writes it: the tab that holds a Web Lock. Other tabs are read-only and can ask the writer to hand over. See `apps/web/src/sync/tabs.ts`.
 
 ## Desktop file bridge
 
@@ -212,7 +212,7 @@ It also:
 ### Web client
 
 - Svelte 5 for the UI.
-- CodeMirror 6 with `loro-codemirror` for editing, live cursors and undo. The spike found two bugs in `loro-codemirror`: undo left the editor out of step with the document, and a sync batch containing a property change and a body change dropped the body change. Both fixes are a few lines and should go upstream. Until then the project carries a patched copy.
+- CodeMirror 6 with `loro-codemirror` for editing, live cursors and undo. The spike found two bugs in `loro-codemirror`: undo left the editor out of step with the document, and a sync batch containing a property change and a body change dropped the body change. Both fixes are a few lines and should go upstream. Until then the project carries a patched copy in `apps/web/src/vendor/loro-codemirror/`.
 - `loro-crdt` using the web build with a separate `.wasm` file, 1.3 MB gzipped.
 - The core library as WebAssembly, and the official SQLite WebAssembly build on OPFS in a worker for the offline index.
 - Large views only render visible rows. A 2,000-row table rendered in full took 429 ms in WebKitGTK and 238 ms in Chromium.
@@ -290,7 +290,7 @@ Scheduled agents that keep records up to date are a likely later feature. They n
 
 Still untested:
 
-- two browser tabs offline at once
+- two browser tabs offline at once (avoided: only one tab per browser writes)
 - Firefox, Safari and mobile browsers
 - files changed while the desktop app is closed
 - file watching on Linux and macOS, case-only renames, moves between folders

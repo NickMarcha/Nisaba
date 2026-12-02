@@ -31,12 +31,21 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
    - test against a real `wss://` server and through a proxy; only `ws://` is tested
    - a doc replaced by the upstream's version (duplicate creation) drops the local history of the losing version from that doc; the content lives on in the conflict copy
    - first sync of a large workspace is one `sync` message (381 KB for 2,000 docs); split it for very large vaults
-4. ~~A test harness with scripted clients that go offline, edit, rename, delete and reconnect. Port the spike checks into it.~~ Done: `crates/nisaba-server/tests/common/` with the spike checks in `tests/scenarios.rs` and a seeded soak test in `tests/soak.rs` (see `tests/README.md`); the browser checks A1–A6 and B0–B3 wait for Phase 2.
+4. ~~A test harness with scripted clients that go offline, edit, rename, delete and reconnect. Port the spike checks into it.~~ Done: `crates/nisaba-server/tests/common/` with the spike checks in `tests/scenarios.rs` and a seeded soak test in `tests/soak.rs` (see `tests/README.md`); the browser checks A1–A4, B0–B3 and C2c run in `apps/web/tests/run.ts` (Phase 2); A5 and A6 (latency) are not ported.
 
 ## Phase 2: web client
 
-1. CodeMirror with `loro-codemirror`, presence and undo.
-2. Offline storage in IndexedDB, and one writing tab per browser.
+1. ~~CodeMirror with `loro-codemirror`, presence and undo.~~ Done: `apps/web` runs on `crates/nisaba-server` with no Yjs. The sync client, doc model, manifest and data layer are in `apps/web/src/sync/`, and every change (typing, properties, create, rename, delete) is a Loro edit. `loro-codemirror` 0.3.3 is carried as a patched copy in `apps/web/src/vendor/loro-codemirror/` with the two spike fixes. The server's content security policy now allows WebAssembly (`'wasm-unsafe-eval'`), so `nisaba-server` with `NISABA_WEB_DIR=apps/web/dist` is a working pair.
+2. ~~Offline storage in IndexedDB, and one writing tab per browser.~~ Done: docs, `last_seq` and unacked docs are stored together in IndexedDB; reconnect sends `hello` with `last_seq` and the dirty docs. A service worker caches the app shell. The tab holding a Web Lock writes; other tabs are read-only with their own live connection and can take over. `npm run test:web` runs 30 end-to-end checks against a real server in vault mode (spike checks A1–A4, B0–B3, C2c, plus vault, create/rename/delete, tabs, and TypeScript against the Rust projection). Follow-ups:
+   - send the `loro-codemirror` fixes upstream and drop the vendored copy
+   - run `npm run test:web` in CI on Linux (only run on Windows with Edge so far)
+   - the Docker image now runs `crates/nisaba-server`; the prototype desktop app still speaks the old protocol and cannot sync with it until Phase 3
+   - server bug: changing a list property to a single value on disk (`tags: [a]` to `tags: foo`) keeps the list, and the server writes it back over the edit
+   - docs that were never opened are stored as a growing list of updates; compact them in the background
+   - a read-only tab keeps updates for docs it has not opened in memory
+   - a conflict copy (`copy` in an ack) moves the local replica to the new id; not tested in a browser
+   - browsers cannot write a float with no fraction: `3.0` set in the browser is written as `3`
+   - the table, kanban and calendar views are hidden behind a placeholder until step 4
 3. Offline index with the core in WebAssembly and SQLite on OPFS.
 4. Table, kanban and calendar views that only render visible rows. Properties form. Schemas and saved views in `.nisaba/`.
 

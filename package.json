@@ -9,10 +9,12 @@
     "dev:desktop": "npm run tauri dev -w @nisaba/desktop",
     "dev:desktop:direct": "cd apps/desktop && npx tauri dev",
     "dev:sync": "cd apps/sync-server && cargo run",
+    "dev:server": "cd crates/nisaba-server && cargo run",
     "dev:web": "npm run dev -w @nisaba/web",
     "build:desktop": "npm run tauri build -w @nisaba/desktop",
     "build:web": "npm run build -w @nisaba/web",
-    "build": "npm run build:web && npm run build:desktop"
+    "build": "npm run build:web && npm run build:desktop",
+    "test:web": "npm run test:e2e -w @nisaba/web"
   },
   "devDependencies": {
     "typescript": "^5.6.0"

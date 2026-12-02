@@ -106,7 +106,7 @@ One-time setup, as `nick`:
    2. Uncomment the `cloudflared` service in the compose file.
    3. Route the public hostname to `http://nisaba:8765`.
 
-Back up `/home/nick/services/nisaba/data/sync.db` the same way as the other SQLite stacks.
+Back up `/home/nick/services/nisaba/data/main/` (the workspace's SQLite file and its Markdown copy) the same way as the other SQLite stacks. Images built before the December 2026 rebuild stored notes in `/data/sync.db` in the old prototype format. The new server ignores that file and starts empty; it can be deleted once nothing in it is needed.
 
 ## Making a release
 

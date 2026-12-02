@@ -21,8 +21,11 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use crate::protocol::{self, close, code, ClientMsg, DecodeError, ServerMsg};
 use crate::workspace::{self, Cmd, Out};
 
-/// The same policy as the prototype server, so the Docker image can switch.
-pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+/// The prototype server's policy, plus `'wasm-unsafe-eval'`: the web client
+/// runs Loro as WebAssembly, which browsers only compile when the policy
+/// allows it. It allows WebAssembly, not `eval`.
+pub const CSP: &str =
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
      img-src 'self' data: blob: https: http:; font-src 'self' data:; \
      connect-src 'self' ws: wss: http: https:; frame-src 'none'; object-src 'none'; \
      base-uri 'self'; form-action 'none'; frame-ancestors 'none'";

@@ -10,7 +10,15 @@
       "types": "./src/index.ts",
       "svelte": "./src/index.ts",
       "default": "./src/index.ts"
-    }
+    },
+    "./renderMarkdown": "./src/renderMarkdown.ts",
+    "./editor/livePreview": "./src/editor/livePreview.ts",
+    "./editor/wikilinkAutocomplete": "./src/editor/wikilinkAutocomplete.ts",
+    "./Placeholder.svelte": {
+      "svelte": "./src/Placeholder.svelte",
+      "default": "./src/Placeholder.svelte"
+    },
+    "./lib/nisaba-logo.svg": "./src/lib/nisaba-logo.svg"
   },
   "peerDependencies": {
     "svelte": "^5.0.0"

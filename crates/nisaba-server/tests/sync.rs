@@ -698,6 +698,7 @@ async fn healthz_and_static_files_with_csp() {
     let dir = tmp();
     let web = tmp();
     std::fs::write(web.path().join("index.html"), "<p>app</p>").unwrap();
+    std::fs::write(web.path().join("loro.wasm"), b"wasm").unwrap();
     let mut cfg = config(dir.path());
     cfg.web_dir = Some(web.path().to_path_buf());
     let server = start(cfg).await;
@@ -715,6 +716,11 @@ async fn healthz_and_static_files_with_csp() {
     assert!(page
         .to_lowercase()
         .contains("content-security-policy: default-src 'self'"));
+    // The web client compiles Loro from a .wasm file.
+    assert!(page.contains("'wasm-unsafe-eval'"));
+    assert!(get("/loro.wasm")
+        .to_lowercase()
+        .contains("content-type: application/wasm"));
     assert!(get("/sync").contains(" 401 "));
     server.shutdown().await;
 }
