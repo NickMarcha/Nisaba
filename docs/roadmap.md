@@ -24,7 +24,8 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
    - the vault manifest
    - the versioned sync protocol with sequence numbers
    - token auth
-3. Desktop file bridge with the rules from the spikes.
+3. ~~Desktop file bridge~~ Done: vault mode in `crates/nisaba-server` (`NISABA_VAULT_DIR`). Open: whether `.nisaba/` (schemas, views) syncs as records, a guard against mass deletes, macOS testing.
+3b. Upstream sync: the local server replicates its workspace to a remote server as a client, so the desktop works offline and syncs when online.
 4. A test harness with scripted clients that go offline, edit, rename, delete and reconnect. Port the spike checks into it. No feature work until it passes.
 
 ## Phase 2: web client

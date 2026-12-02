@@ -1,5 +1,5 @@
 //! One SQLite file per workspace: the update log, per-doc snapshots, and the
-//! bookkeeping for conflict copies and the Markdown copy.
+//! bookkeeping for conflict copies, the Markdown copy and the vault bridge.
 //!
 //! Every row of `updates` is one Loro update for one doc, numbered by a global
 //! `seq`. `AUTOINCREMENT` keeps seqs from being reused after compaction
@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS md_files (
     doc_id TEXT PRIMARY KEY,
     path   TEXT NOT NULL,
     seq    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vault_files (
+    doc_id    TEXT PRIMARY KEY,
+    path      TEXT NOT NULL,
+    hash      TEXT NOT NULL,
+    frontiers BLOB NOT NULL
 );
 ";
 
@@ -330,4 +336,72 @@ impl Storage {
             .execute("DELETE FROM md_files WHERE doc_id = ?1", [doc_id])?;
         Ok(())
     }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// What the vault bridge last wrote or imported for each doc:
+    /// id -> (path, content hash, encoded frontiers of that version).
+    pub fn vault_files(&self) -> Result<BTreeMap<String, VaultFile>> {
+        let mut out = BTreeMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT doc_id, path, hash, frontiers FROM vault_files")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                VaultFile {
+                    path: r.get(1)?,
+                    hash: r.get(2)?,
+                    frontiers: r.get(3)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (id, f) = row?;
+            out.insert(id, f);
+        }
+        Ok(out)
+    }
+
+    pub fn set_vault_file(&self, doc_id: &str, f: &VaultFile) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO vault_files (doc_id, path, hash, frontiers) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (doc_id) DO UPDATE SET path = excluded.path, hash = excluded.hash,
+                 frontiers = excluded.frontiers",
+            params![doc_id, f.path, f.hash, f.frontiers],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_vault_file(&self, doc_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM vault_files WHERE doc_id = ?1", [doc_id])?;
+        Ok(())
+    }
+
+    pub fn clear_vault_files(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM vault_files", [])?;
+        Ok(())
+    }
+}
+
+/// One row of `vault_files`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VaultFile {
+    pub path: String,
+    pub hash: String,
+    pub frontiers: Vec<u8>,
 }

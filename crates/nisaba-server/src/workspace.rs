@@ -81,6 +81,9 @@ pub struct Settings {
     /// Drop a doc from memory when nobody used it for this long.
     pub doc_idle: Duration,
     pub markdown_debounce: Duration,
+    /// Keep the write-only Markdown copy in `<dir>/markdown`. Off in vault
+    /// mode, where the vault bridge writes the files instead.
+    pub markdown_copy: bool,
     pub busy_timeout: Duration,
     /// How often eviction and compaction run.
     pub maintenance_every: Duration,
@@ -113,11 +116,18 @@ pub fn db_path(dir: &std::path::Path) -> PathBuf {
 
 /// Open (or create) the workspace directory and start its actor.
 pub fn start(settings: Settings) -> Result<Handle, String> {
-    std::fs::create_dir_all(settings.dir.join("markdown")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&settings.dir).map_err(|e| e.to_string())?;
     let db = db_path(&settings.dir);
     let storage = Storage::open(&db, settings.busy_timeout).map_err(|e| e.to_string())?;
-    let writer = markdown::Writer::spawn(settings.dir.join("markdown"), &db, settings.busy_timeout)
-        .map_err(|e| e.to_string())?;
+    let writer = if settings.markdown_copy {
+        std::fs::create_dir_all(settings.dir.join("markdown")).map_err(|e| e.to_string())?;
+        Some(
+            markdown::Writer::spawn(settings.dir.join("markdown"), &db, settings.busy_timeout)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let manifest = storage.load_doc(MANIFEST_ID).map_err(|e| e.to_string())?;
     manifest.set_record_timestamp(true);
     let entries = manifest::entries(&manifest);
@@ -249,7 +259,8 @@ struct Actor {
     conns: HashMap<u64, Conn>,
     /// Doc id -> when its Markdown copy is due (last change + debounce).
     md_dirty: HashMap<String, Instant>,
-    writer: markdown::Writer,
+    /// None in vault mode.
+    writer: Option<markdown::Writer>,
     last_maintenance: Instant,
 }
 
@@ -272,7 +283,9 @@ impl Actor {
             }
         }
         self.flush_markdown(true);
-        self.writer.flush();
+        if let Some(w) = &self.writer {
+            w.flush();
+        }
         for conn in self.conns.values() {
             let _ = conn
                 .out
@@ -310,7 +323,9 @@ impl Actor {
             }
             Cmd::FlushMarkdown(done) => {
                 self.flush_markdown(true);
-                self.writer.flush();
+                if let Some(w) = &self.writer {
+                    w.flush();
+                }
                 let _ = done.send(());
             }
             Cmd::Shutdown => {}
@@ -511,9 +526,11 @@ impl Actor {
             });
         }
         let due = Instant::now() + self.settings.markdown_debounce;
-        for id in &batch.touched {
-            if id != MANIFEST_ID {
-                self.md_dirty.insert(id.clone(), due);
+        if self.writer.is_some() {
+            for id in &batch.touched {
+                if id != MANIFEST_ID {
+                    self.md_dirty.insert(id.clone(), due);
+                }
             }
         }
         for (to, frame) in batch.frames {
@@ -896,6 +913,9 @@ impl Actor {
 
     /// After a restart, mark files whose Markdown copy is behind the database.
     fn catch_up_markdown(&mut self) -> rusqlite::Result<()> {
+        if self.writer.is_none() {
+            return Ok(());
+        }
         let written = self.storage.md_files()?;
         let seqs = self.storage.doc_seqs()?;
         let now = Instant::now();
@@ -923,6 +943,9 @@ impl Actor {
     }
 
     fn flush_markdown(&mut self, all: bool) {
+        let Some(writer) = &self.writer else {
+            return;
+        };
         let now = Instant::now();
         let due: Vec<String> = self
             .md_dirty
@@ -942,7 +965,7 @@ impl Actor {
                 .and_then(|e| e.live_path())
                 .map(str::to_string);
             let Some(path) = path else {
-                self.writer.send(Job::Remove { id });
+                writer.send(Job::Remove { id });
                 continue;
             };
             // Use the live doc if there is one, otherwise load it just for this.
@@ -956,7 +979,7 @@ impl Actor {
                     }
                 },
             };
-            self.writer.send(Job::Put {
+            writer.send(Job::Put {
                 id,
                 path,
                 content,

@@ -28,6 +28,8 @@ tower-http = { version = "0.6", features = ["fs", "set-header"] }
 tower = "0.5"
 futures-util = "0.3"
 urlencoding = "2"
+notify-debouncer-full = "0.8"
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio-tungstenite = "0.28"

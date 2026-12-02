@@ -1,5 +1,5 @@
-//! HTTP: `/healthz`, the `/sync` WebSocket behind the token, and the web
-//! client's static files.
+//! HTTP: `/healthz`, the `/sync` WebSocket and `/api/vault/status` behind
+//! the token, and the web client's static files.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +36,7 @@ pub struct Registry {
 
 pub struct AppState {
     pub registry: Registry,
+    pub vault: Option<Arc<crate::vault::Handle>>,
     pub token: Option<String>,
     pub max_message_bytes: usize,
     next_conn: AtomicU64,
@@ -46,15 +47,18 @@ pub fn router(
     token: Option<String>,
     max_message_bytes: usize,
     web_dir: Option<&std::path::Path>,
+    vault: Option<Arc<crate::vault::Handle>>,
 ) -> Router {
     let state = Arc::new(AppState {
         registry,
+        vault,
         token,
         max_message_bytes,
         next_conn: AtomicU64::new(1),
     });
     let sync = Router::new()
         .route("/sync", get(sync_ws))
+        .route("/api/vault/status", get(vault_status))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -71,6 +75,14 @@ pub fn router(
         app = app.fallback_service(files);
     }
     app.with_state(state)
+}
+
+/// Files the vault bridge could not import, and why. 404 outside vault mode.
+async fn vault_status(State(state): State<Arc<AppState>>) -> Response {
+    match &state.vault {
+        Some(v) => axum::Json(v.status_json()).into_response(),
+        None => (StatusCode::NOT_FOUND, "vault mode is off").into_response(),
+    }
 }
 
 /// Constant-time comparison, so response timing does not leak the token.

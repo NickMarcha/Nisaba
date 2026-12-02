@@ -7,6 +7,7 @@
 //! - [`workspace`]: the actor that owns a workspace's live docs
 //! - [`manifest`]: the vault manifest and its rules
 //! - [`markdown`]: the Markdown copy writer
+//! - [`vault`]: vault mode, the two-way file bridge
 //! - [`docmodel`]: doc layout and Markdown projection
 //! - [`http`]: routes, auth and the WebSocket connection loop
 
@@ -17,6 +18,7 @@ pub mod manifest;
 pub mod markdown;
 pub mod protocol;
 pub mod storage;
+pub mod vault;
 pub mod workspace;
 
 use std::collections::HashMap;
@@ -30,6 +32,7 @@ pub use config::{Config, Mode};
 pub struct RunningServer {
     pub addr: SocketAddr,
     workspaces: Vec<Arc<workspace::Handle>>,
+    vault: Option<Arc<vault::Handle>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     serve: tokio::task::JoinHandle<()>,
 }
@@ -49,6 +52,7 @@ impl RunningServer {
             compact_idle: config.compact_idle,
             doc_idle: config.doc_idle,
             markdown_debounce: config.markdown_debounce,
+            markdown_copy: config.vault_dir.is_none(),
             busy_timeout: config.busy_timeout,
             maintenance_every: config.maintenance_every,
         };
@@ -57,6 +61,33 @@ impl RunningServer {
                 .await
                 .map_err(|e| e.to_string())??,
         );
+        let vault = match &config.vault_dir {
+            None => None,
+            Some(dir) => {
+                let opts = vault::Options {
+                    root: dir.clone(),
+                    db: workspace::db_path(&config.data_dir.join(&config.workspace)),
+                    busy_timeout: config.busy_timeout,
+                    watch_debounce: config.vault_watch_debounce,
+                    coalesce: Duration::from_millis(10),
+                    write_debounce: config.markdown_debounce,
+                    delete_grace: config.vault_delete_grace,
+                };
+                let ws = handle.clone();
+                let started = tokio::task::spawn_blocking(move || vault::start(opts, ws))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+                match started {
+                    Ok(v) => Some(Arc::new(v)),
+                    Err(e) => {
+                        let h = handle.clone();
+                        let _ = tokio::task::spawn_blocking(move || h.stop()).await;
+                        return Err(format!("vault: {e}"));
+                    }
+                }
+            }
+        };
         let mut map = HashMap::new();
         map.insert(handle.name.clone(), handle.clone());
         let app = http::router(
@@ -64,12 +95,20 @@ impl RunningServer {
             config.token.clone(),
             config.max_message_bytes,
             config.web_dir.as_deref(),
+            vault.clone(),
         );
         let listener = match tokio::net::TcpListener::bind(&config.addr).await {
             Ok(l) => l,
             Err(e) => {
                 let h = handle.clone();
-                let _ = tokio::task::spawn_blocking(move || h.stop()).await;
+                let v = vault.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(v) = v {
+                        v.stop();
+                    }
+                    h.stop()
+                })
+                .await;
                 return Err(format!("could not listen on {}: {e}", config.addr));
             }
         };
@@ -86,6 +125,7 @@ impl RunningServer {
         Ok(RunningServer {
             addr,
             workspaces: vec![handle],
+            vault,
             stop: Some(stop),
             serve,
         })
@@ -101,8 +141,25 @@ impl RunningServer {
         }
     }
 
-    /// Stop the workspaces (which closes every socket and the database), then the listener.
+    /// The vault bridge, in vault mode.
+    pub fn vault(&self) -> Option<&vault::Handle> {
+        self.vault.as_deref()
+    }
+
+    /// In vault mode: handle every pending file change and doc write now, and
+    /// wait until the workspace has stored what the bridge sent.
+    pub async fn flush_vault(&self) {
+        if let Some(v) = self.vault.clone() {
+            let _ = tokio::task::spawn_blocking(move || v.flush()).await;
+        }
+    }
+
+    /// Stop the vault bridge, then the workspaces (which closes every socket
+    /// and the database), then the listener.
     pub async fn shutdown(mut self) {
+        if let Some(v) = self.vault.take() {
+            let _ = tokio::task::spawn_blocking(move || v.stop()).await;
+        }
         for ws in std::mem::take(&mut self.workspaces) {
             let _ = tokio::task::spawn_blocking(move || ws.stop()).await;
         }

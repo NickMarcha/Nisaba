@@ -1,0 +1,871 @@
+//! Vault mode: a server with a real folder attached, a remote client (the
+//! test client from `common`) standing in for other devices, and files
+//! edited the way editors, agents and git edit them.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::*;
+use loro::ToJson;
+use nisaba_server::protocol::MANIFEST_ID;
+use nisaba_server::{Config, RunningServer};
+
+fn tmp() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+fn vault_config(data: &Path, vault: &Path) -> Config {
+    Config {
+        vault_dir: Some(vault.to_path_buf()),
+        vault_watch_debounce: Duration::from_millis(30),
+        vault_delete_grace: Duration::from_millis(300),
+        ..config(data)
+    }
+}
+
+fn file(vault: &Path, rel: &str) -> PathBuf {
+    vault.join(rel)
+}
+
+fn read(vault: &Path, rel: &str) -> Option<String> {
+    std::fs::read_to_string(file(vault, rel)).ok()
+}
+
+fn write(vault: &Path, rel: &str, content: &str) {
+    let p = file(vault, rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, content).unwrap();
+}
+
+fn id_in(content: &str) -> Option<String> {
+    let p = nisaba_core::parse(content);
+    match p.props.get("id") {
+        Some(nisaba_core::PropValue::String(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn body_of(content: &str) -> String {
+    nisaba_core::parse(content).body
+}
+
+/// File names in a folder, as the file system spells them.
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|it| {
+            it.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Keep the client's socket served while waiting for `cond`.
+async fn until(c: &mut Client, what: &str, cond: impl Fn(&Client) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !cond(c) {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        if c.online() {
+            c.pump_for(Duration::from_millis(25)).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+/// Wait on something outside any client.
+async fn eventually(what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn path_of(c: &Client, id: &str) -> Option<String> {
+    c.entries()
+        .get(id)
+        .and_then(|e| e.live_path().map(str::to_string))
+}
+
+fn id_at(c: &Client, path: &str) -> Option<String> {
+    c.entries()
+        .iter()
+        .find(|(_, e)| e.live_path() == Some(path))
+        .map(|(id, _)| id.clone())
+}
+
+fn updates(s: &RunningServer) -> u64 {
+    s.vault().unwrap().stats.updates()
+}
+
+/// GET with the token; returns status and body.
+async fn http_get(s: &RunningServer, path: &str, token: Option<&str>) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(s.addr).await.unwrap();
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    tcp.write_all(format!("GET {path} HTTP/1.0\r\nHost: x\r\n{auth}\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut buf = String::new();
+    tcp.read_to_string(&mut buf).await.unwrap();
+    let status = buf[9..12].parse().unwrap();
+    let body = buf.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status, body)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_scan_assigns_ids_splits_copies_and_skips_broken_files() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    write(
+        v,
+        "with-id.md",
+        "---\nid: keep01\nstatus: draft\n---\n# Kept\n",
+    );
+    write(
+        v,
+        "with-id copy.md",
+        "---\nid: keep01\nstatus: draft\n---\n# Kept\n",
+    );
+    write(v, "no-id.md", "# Fresh note\r\n\r\nWritten on Windows.\r\n");
+    write(v, "sub/deep.md", "---\ntags: [a, b]\n---\nDeep.\n");
+    let broken = "---\nid: [unclosed\ntitle: x\n---\nStill here.\n";
+    write(v, "broken.md", broken);
+    write(v, ".obsidian/workspace.md", "not a note\n");
+    write(v, "notes.txt", "not markdown\n");
+
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+
+    // Ids written into the files that lacked one, in the normalised layout.
+    let fresh = read(v, "no-id.md").unwrap();
+    let fresh_id = id_in(&fresh).expect("no-id.md got an id");
+    assert_eq!(
+        fresh,
+        format!("---\nid: {fresh_id}\n---\n# Fresh note\n\nWritten on Windows.\n")
+    );
+    let deep = read(v, "sub/deep.md").unwrap();
+    let deep_id = id_in(&deep).expect("sub/deep.md got an id");
+    assert!(deep.contains("tags:\n  - a\n  - b\n"), "{deep}");
+    // The original keeps its id, the copy gets a new one.
+    assert_eq!(
+        id_in(&read(v, "with-id.md").unwrap()).as_deref(),
+        Some("keep01")
+    );
+    let copy_id = id_in(&read(v, "with-id copy.md").unwrap()).unwrap();
+    assert_ne!(copy_id, "keep01");
+    // The broken file is left alone, and reported.
+    assert_eq!(read(v, "broken.md").unwrap(), broken);
+    assert_eq!(read(v, ".obsidian/workspace.md").unwrap(), "not a note\n");
+    let (code, body) = http_get(&server, "/api/vault/status", Some(TOKEN)).await;
+    assert_eq!(code, 200);
+    let status: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        status["errors"]["broken.md"]
+            .as_str()
+            .unwrap()
+            .contains("frontmatter"),
+        "{body}"
+    );
+    assert_eq!(http_get(&server, "/api/vault/status", None).await.0, 401);
+    println!("status: {body}");
+
+    // The docs exist on the server, at the right paths.
+    assert_eq!(path_of(&remote, "keep01").as_deref(), Some("with-id.md"));
+    assert_eq!(
+        path_of(&remote, &copy_id).as_deref(),
+        Some("with-id copy.md")
+    );
+    assert_eq!(path_of(&remote, &fresh_id).as_deref(), Some("no-id.md"));
+    assert_eq!(path_of(&remote, &deep_id).as_deref(), Some("sub/deep.md"));
+    assert_eq!(remote.entries().len(), 4);
+    assert_eq!(
+        remote.text(&fresh_id),
+        "# Fresh note\n\nWritten on Windows.\n"
+    );
+    assert_eq!(remote.markdown(&deep_id), deep);
+
+    // Fixing the frontmatter imports the file and clears the error.
+    write(
+        v,
+        "broken.md",
+        "---\nid: fixed01\ntitle: x\n---\nStill here.\n",
+    );
+    until(&mut remote, "fixed file imported", |c| {
+        path_of(c, "fixed01").as_deref() == Some("broken.md")
+    })
+    .await;
+    assert_eq!(remote.text("fixed01"), "Still here.\n");
+    let (_, body) = http_get(&server, "/api/vault/status", Some(TOKEN)).await;
+    assert!(!body.contains("broken.md"), "{body}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broken_frontmatter_is_never_overwritten_and_merges_once_fixed() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    remote
+        .create(
+            "b1",
+            "draft.md",
+            "---
+id: b1
+status: draft
+---
+first
+",
+        )
+        .await;
+    eventually("draft.md written", || read(v, "draft.md").is_some()).await;
+    server.flush_vault().await;
+
+    // The user breaks the frontmatter while editing the body...
+    let broken = "---
+id: b1
+status: [draft
+---
+first
+local line
+";
+    write(v, "draft.md", broken);
+    eventually("error reported", || {
+        server
+            .vault()
+            .unwrap()
+            .status
+            .lock()
+            .unwrap()
+            .contains_key("draft.md")
+    })
+    .await;
+    // ...and a remote edit arrives: the broken file stays as the user left it.
+    remote
+        .edit("b1", |d| {
+            let t = d.get_text("body");
+            t.insert(
+                t.len_unicode(),
+                "remote line
+",
+            )
+            .unwrap();
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.flush_vault().await;
+    assert_eq!(read(v, "draft.md").unwrap(), broken);
+    assert_eq!(
+        remote.text("b1"),
+        "first
+remote line
+"
+    );
+
+    // Fixed: imported, merged with the remote edit, error cleared.
+    write(v, "draft.md", &broken.replace("[draft", "review"));
+    until(&mut remote, "fixed file imported", |c| {
+        c.text("b1").contains("local line") && c.markdown("b1").contains("status: review")
+    })
+    .await;
+    eventually("merge written", || {
+        read(v, "draft.md").is_some_and(|s| s.contains("local line") && s.contains("remote line"))
+    })
+    .await;
+    assert!(server.vault().unwrap().status.lock().unwrap().is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn echo_twenty_remote_edits_written_zero_updates_back() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    remote
+        .create("e1", "echo.md", "---\nid: e1\n---\nstart\n")
+        .await;
+    eventually("echo.md written", || read(v, "echo.md").is_some()).await;
+    server.flush_vault().await;
+    let sent_before = updates(&server);
+    let written_before = server.vault().unwrap().stats.written();
+    let remote_vv = remote.doc("e1").oplog_vv();
+
+    for i in 0..20 {
+        remote
+            .edit("e1", |d| {
+                let t = d.get_text("body");
+                t.insert(t.len_unicode(), &format!("line {i}\n")).unwrap();
+            })
+            .await;
+        let marker = format!("line {i}\n");
+        eventually("edit on disk", || {
+            read(v, "echo.md").is_some_and(|s| s.contains(&marker))
+        })
+        .await;
+    }
+    // Give the watcher time to report every write, then settle.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    server.flush_vault().await;
+    remote.pump_for(Duration::from_millis(200)).await;
+
+    let written = server.vault().unwrap().stats.written() - written_before;
+    let sent = updates(&server) - sent_before;
+    println!("ECHO: bridge wrote echo.md {written} times, sent {sent} updates back");
+    assert_eq!(written, 20);
+    assert_eq!(sent, 0);
+    // Nothing from another peer reached the remote doc.
+    let after = remote.doc("e1").oplog_vv();
+    assert_eq!(
+        after.len(),
+        remote_vv.len(),
+        "a new peer edited e1: {after:?}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_edit_while_remote_types_keeps_both() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("browser", &url(&server));
+    remote.connect().await.unwrap();
+    remote
+        .create(
+            "m1",
+            "meeting.md",
+            "---\nid: m1\n---\n# Meeting notes\n\n- item one\n- item two\n",
+        )
+        .await;
+    eventually("meeting.md written", || read(v, "meeting.md").is_some()).await;
+    // The agent reads the file...
+    let seen_by_agent = read(v, "meeting.md").unwrap();
+
+    // ...the browser starts typing at the start of line 1, and the bridge
+    // writes that to the file...
+    let typed = "CONCURRENT-EDIT-FROM-BROWSER";
+    let (first, rest) = typed.split_at(8);
+    for (i, ch) in first.chars().enumerate() {
+        remote
+            .edit("m1", |d| {
+                d.get_text("body").insert(i, &ch.to_string()).unwrap()
+            })
+            .await;
+    }
+    eventually("typing on disk", || {
+        read(v, "meeting.md").is_some_and(|s| s.contains(first))
+    })
+    .await;
+
+    // ...then the agent writes its version, based on what it read, while the
+    // browser keeps typing.
+    let agent = format!("{seen_by_agent}- agent item\n");
+    write(v, "meeting.md", &agent);
+    for (i, ch) in rest.chars().enumerate() {
+        remote
+            .edit("m1", |d| {
+                d.get_text("body").insert(8 + i, &ch.to_string()).unwrap()
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let want = format!("{typed}# Meeting notes\n\n- item one\n- item two\n- agent item\n");
+    until(&mut remote, "both edits in the doc", |c| {
+        c.text("m1") == want
+    })
+    .await;
+    server.flush_vault().await;
+    eventually("both edits on disk", || {
+        read(v, "meeting.md").is_some_and(|s| body_of(&s) == want)
+    })
+    .await;
+    let on_disk = read(v, "meeting.md").unwrap();
+    println!("line 1 after the agent edit: {:?}", on_disk.lines().nth(3));
+    assert_eq!(
+        on_disk.lines().nth(3),
+        Some("CONCURRENT-EDIT-FROM-BROWSER# Meeting notes")
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_rewrites_whole_file_with_crlf_minimal_ops() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    let mut body = String::from("# Release plan\n\n");
+    for i in 1..=40 {
+        body.push_str(&format!(
+            "Line {i}: some text that the agent should leave alone.\n"
+        ));
+    }
+    let md = format!("---\nid: a1\nstatus: draft\ntags:\n  - plan\n---\n{body}");
+    remote.create("a1", "plan.md", &md).await;
+    eventually("plan.md written", || {
+        read(v, "plan.md").as_deref() == Some(md.as_str())
+    })
+    .await;
+    server.flush_vault().await;
+
+    // The remote device edits line 35 while offline.
+    remote.disconnect().await;
+    remote
+        .edit("a1", |d| {
+            let t = d.get_text("body");
+            let at = t.to_string().find("Line 35:").unwrap();
+            let at = t.to_string()[..at].chars().count();
+            t.insert(at, "[remote] ").unwrap();
+        })
+        .await;
+
+    // The agent rewrites the whole file, with CRLF: one changed line, one new
+    // line, a changed property and a new tag.
+    let rewritten = md
+        .replace("status: draft", "status: review")
+        .replace("  - plan\n", "  - plan\n  - q3\n")
+        .replace(
+            "Line 5: some text that the agent should leave alone.",
+            "Line 5: rewritten by the agent.",
+        )
+        .replace(
+            "Line 40: some text that the agent should leave alone.\n",
+            "Line 40: some text that the agent should leave alone.\nLine 41: added by the agent.\n",
+        )
+        .replace('\n', "\r\n");
+    let (ops0, sent0) = (server.vault().unwrap().stats.ops(), updates(&server));
+    write(v, "plan.md", &rewritten);
+    eventually("agent edit imported", || updates(&server) > sent0).await;
+    server.flush_vault().await;
+    let ops = server.vault().unwrap().stats.ops() - ops0;
+    let sent = updates(&server) - sent0;
+    let naive = md.chars().count() + rewritten.chars().count();
+    println!("AGENT REWRITE: {sent} update(s), {ops} Loro ops (deleting and re-inserting the file would be about {naive})");
+    // "Line 5: some text that the agent should leave alone.\n" deleted (54),
+    // the new line 5 inserted (32) and line 41 inserted (29), plus status and
+    // one tag: 116 ops.
+    assert_eq!(sent, 1);
+    assert!(ops <= 130, "{ops} ops");
+
+    remote.connect().await.unwrap();
+    until(&mut remote, "agent edit reached the remote", |c| {
+        c.text("a1").contains("rewritten by the agent")
+    })
+    .await;
+    let want_line35 = "[remote] Line 35: some text that the agent should leave alone.";
+    eventually("remote edit on disk", || {
+        read(v, "plan.md").is_some_and(|s| s.contains(want_line35))
+    })
+    .await;
+    server.flush_vault().await;
+    let on_disk = read(v, "plan.md").unwrap();
+    assert!(!on_disk.contains('\r'), "file is LF again");
+    assert_eq!(on_disk, remote.markdown("a1"));
+    assert!(on_disk.contains("status: review"));
+    assert!(on_disk.contains("  - q3\n"));
+    assert!(on_disk.contains("Line 41: added by the agent.\n"));
+    assert!(on_disk.contains(want_line35));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_rewrites_of_one_sentence_keep_both_lines() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    let md = "---\nid: s1\n---\n## Research\n\nNotion died during filming today.\n\n## Next\n";
+    remote.create("s1", "research.md", md).await;
+    eventually("research.md written", || read(v, "research.md").is_some()).await;
+    server.flush_vault().await;
+
+    // Another device rewrites the sentence offline through its own file
+    // bridge (or an agent), so as a line-level edit.
+    remote.disconnect().await;
+    remote
+        .edit("s1", |d| {
+            let t = d.get_text("body").to_string();
+            let new = t.replace(
+                "Notion died during filming today.",
+                "Notion went down mid-recording, twice.",
+            );
+            nisaba_server::docmodel::set_body(d, &new);
+        })
+        .await;
+    // On disk, someone else rewrites the same sentence.
+    let sent0 = updates(&server);
+    write(
+        v,
+        "research.md",
+        &md.replace(
+            "Notion died during filming today.",
+            "Notion crashed while I was recording.",
+        ),
+    );
+    eventually("disk rewrite imported", || updates(&server) > sent0).await;
+    remote.connect().await.unwrap();
+    until(&mut remote, "both rewrites merged", |c| {
+        let t = c.text("s1");
+        t.contains("mid-recording") && t.contains("crashed")
+    })
+    .await;
+    let text = remote.text("s1");
+    println!("merged: {text:?}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines.contains(&"Notion went down mid-recording, twice."),
+        "{text}"
+    );
+    assert!(
+        lines.contains(&"Notion crashed while I was recording."),
+        "{text}"
+    );
+    assert!(!text.contains("died"));
+    eventually("merge on disk", || {
+        read(v, "research.md").is_some_and(|s| body_of(&s) == text)
+    })
+    .await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_and_case_only_rename_on_disk() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    remote
+        .create("r1", "Note.md", "---\nid: r1\n---\nrename me\n")
+        .await;
+    eventually("Note.md written", || read(v, "Note.md").is_some()).await;
+    server.flush_vault().await;
+
+    std::fs::create_dir_all(v.join("sub")).unwrap();
+    std::fs::rename(v.join("Note.md"), v.join("sub").join("moved.md")).unwrap();
+    until(&mut remote, "rename reached the remote", |c| {
+        path_of(c, "r1").as_deref() == Some("sub/moved.md")
+    })
+    .await;
+
+    std::fs::rename(
+        v.join("sub").join("moved.md"),
+        v.join("sub").join("Moved.md"),
+    )
+    .unwrap();
+    until(&mut remote, "case-only rename reached the remote", |c| {
+        path_of(c, "r1").as_deref() == Some("sub/Moved.md")
+    })
+    .await;
+    // Wait past the delete grace: nothing may be taken as deleted.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    server.flush_vault().await;
+    remote.pump_for(Duration::from_millis(100)).await;
+    let entries = remote.entries();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(!entries["r1"].deleted);
+    assert_eq!(names(&v.join("sub")), vec!["Moved.md".to_string()]);
+    assert_eq!(names(v), vec!["sub".to_string()]);
+    assert_eq!(remote.text("r1"), "rename me\n");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copying_a_file_gives_the_copy_a_new_id() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    remote
+        .create(
+            "c1",
+            "orig.md",
+            "---\nid: c1\nstatus: draft\n---\ncopy me\n",
+        )
+        .await;
+    eventually("orig.md written", || read(v, "orig.md").is_some()).await;
+    server.flush_vault().await;
+
+    std::fs::copy(v.join("orig.md"), v.join("orig copy.md")).unwrap();
+    until(&mut remote, "copy reached the remote", |c| {
+        id_at(c, "orig copy.md").is_some()
+    })
+    .await;
+    let copy_id = id_at(&remote, "orig copy.md").unwrap();
+    assert_ne!(copy_id, "c1");
+    eventually("new id written into the copy", || {
+        read(v, "orig copy.md").and_then(|s| id_in(&s)) == Some(copy_id.clone())
+    })
+    .await;
+    assert_eq!(id_in(&read(v, "orig.md").unwrap()).as_deref(), Some("c1"));
+    assert_eq!(path_of(&remote, "c1").as_deref(), Some("orig.md"));
+    until(&mut remote, "copy doc", |c| c.text(&copy_id) == "copy me\n").await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deletes_on_disk_remote_deletes_and_delete_versus_edit() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    remote
+        .create("d1", "gone.md", "---\nid: d1\n---\nbye\n")
+        .await;
+    remote
+        .create("d2", "notes/trash-me.md", "---\nid: d2\n---\ntrash\n")
+        .await;
+    remote
+        .create("d3", "edited.md", "---\nid: d3\n---\nkeep editing\n")
+        .await;
+    eventually("files written", || {
+        ["gone.md", "notes/trash-me.md", "edited.md"]
+            .iter()
+            .all(|f| read(v, f).is_some())
+    })
+    .await;
+    server.flush_vault().await;
+
+    // Deleted on disk: a manifest delete.
+    std::fs::remove_file(v.join("gone.md")).unwrap();
+    until(&mut remote, "disk delete reached the remote", |c| {
+        c.entries().get("d1").is_some_and(|e| e.deleted)
+    })
+    .await;
+
+    // Deleted by the remote: the file goes to .trash.
+    remote.delete("d2").await;
+    eventually("file moved to .trash", || {
+        read(v, "notes/trash-me.md").is_none() && read(v, ".trash/notes/trash-me.md").is_some()
+    })
+    .await;
+
+    // The remote edits d3 offline while the file is deleted on disk.
+    remote.disconnect().await;
+    remote
+        .edit("d3", |d| {
+            d.get_text("body").insert(0, "offline edit. ").unwrap()
+        })
+        .await;
+    std::fs::remove_file(v.join("edited.md")).unwrap();
+    let mut observer = Client::new("observer", &url(&server));
+    observer.connect().await.unwrap();
+    until(&mut observer, "disk delete of d3", |c| {
+        c.entries().get("d3").is_some_and(|e| e.deleted)
+    })
+    .await;
+    // Back online: the edit beats the delete, and the file comes back.
+    remote.connect().await.unwrap();
+    until(&mut remote, "d3 restored", |c| {
+        c.entries().get("d3").is_some_and(|e| !e.deleted)
+    })
+    .await;
+    eventually("edited.md back on disk with the edit", || {
+        read(v, "edited.md").is_some_and(|s| s.contains("offline edit. keep editing"))
+    })
+    .await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_imports_what_changed_while_closed() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    remote
+        .create("k1", "one.md", "---\nid: k1\n---\none\n")
+        .await;
+    remote
+        .create("k2", "two.md", "---\nid: k2\n---\ntwo\n")
+        .await;
+    eventually("files written", || {
+        read(v, "one.md").is_some() && read(v, "two.md").is_some()
+    })
+    .await;
+    server.flush_vault().await;
+    server.shutdown().await;
+    remote.pump_until(|_| false).await;
+
+    // App closed: edit two files, add one.
+    write(v, "one.md", "---\nid: k1\n---\none\nedited while closed\n");
+    write(v, "two.md", "---\nid: k2\nstatus: done\n---\ntwo\n");
+    write(v, "three.md", "# Three\n");
+
+    let server = start(vault_config(data.path(), v)).await;
+    remote.url = url(&server);
+    remote.connect().await.unwrap();
+    until(&mut remote, "changes imported", |c| {
+        c.text("k1") == "one\nedited while closed\n"
+            && c.markdown("k2").contains("status: done")
+            && id_at(c, "three.md").is_some()
+    })
+    .await;
+    let three = id_at(&remote, "three.md").unwrap();
+    assert_eq!(id_in(&read(v, "three.md").unwrap()), Some(three.clone()));
+    until(&mut remote, "three.md doc", |c| {
+        c.text(&three) == "# Three\n"
+    })
+    .await;
+    assert_eq!(remote.entries().len(), 3);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_save_through_temp_file_is_imported_once() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    remote
+        .create("t1", "temp.md", "---\nid: t1\n---\nbefore\n")
+        .await;
+    eventually("temp.md written", || read(v, "temp.md").is_some()).await;
+    server.flush_vault().await;
+    let sent0 = updates(&server);
+
+    // Like VS Code, vim (backupcopy=no) or Obsidian: write a temp file,
+    // then rename it over the original.
+    write(v, "temp.md.tmp", "---\nid: t1\n---\nafter\n");
+    std::fs::rename(v.join("temp.md.tmp"), v.join("temp.md")).unwrap();
+    until(&mut remote, "save imported", |c| c.text("t1") == "after\n").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    server.flush_vault().await;
+    let sent = updates(&server) - sent0;
+    println!("TEMP+RENAME SAVE: {sent} update(s)");
+    assert_eq!(sent, 1);
+    assert_eq!(names(v), vec!["temp.md".to_string()]);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reserved_windows_name_from_a_remote_device_is_written_safely() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    remote
+        .create("w1", "CON.md", "---\nid: w1\n---\nconsole\n")
+        .await;
+    until(&mut remote, "safe name in the manifest", |c| {
+        path_of(c, "w1").as_deref() == Some("CON_.md")
+    })
+    .await;
+    eventually("CON_.md on disk", || {
+        names(v) == vec!["CON_.md".to_string()]
+    })
+    .await;
+    assert_eq!(read(v, "CON_.md").unwrap(), remote.markdown("w1"));
+    let notice = remote.doc(MANIFEST_ID).get_deep_value().to_json_value()["files"]["w1"]
+        ["reservedName"]["wanted"]
+        .clone();
+    assert_eq!(notice, "CON.md");
+    server.shutdown().await;
+}
+
+/// Upstream sync (a server that is itself a client of another server) does
+/// not exist yet, so the test client carries docs from one vault-mode server
+/// to the other, as the second device's sync would.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_devices_adopt_the_same_file_without_doubling_it() {
+    let (data_a, vault_a, data_b, vault_b) = (tmp(), tmp(), tmp(), tmp());
+    let same = "---\nid: g1\n---\n# Shared\n\nCloned from git on both machines.\n";
+    write(vault_a.path(), "shared.md", same);
+    write(vault_b.path(), "shared.md", same);
+    write(
+        vault_a.path(),
+        "differs.md",
+        "---\nid: g2\n---\nversion A\n",
+    );
+    write(
+        vault_b.path(),
+        "differs.md",
+        "---\nid: g2\n---\nversion B\n",
+    );
+    let a = start(vault_config(data_a.path(), vault_a.path())).await;
+    let b = start(vault_config(data_b.path(), vault_b.path())).await;
+
+    let mut courier = Client::new("courier", &url(&a));
+    courier.connect().await.unwrap();
+    courier.disconnect().await;
+    courier.url = url(&b);
+    courier.last_seq = 0;
+    courier.dirty = courier.docs.keys().cloned().collect();
+    courier.connect().await.unwrap();
+
+    let vb = vault_b.path();
+    eventually("conflict copy written on B", || {
+        read(vb, "differs (conflict).md").is_some()
+    })
+    .await;
+    b.flush_vault().await;
+    courier.pump_for(Duration::from_millis(200)).await;
+    // Identical files made identical docs: the body is there once.
+    assert_eq!(body_of(&read(vb, "shared.md").unwrap()), body_of(same));
+    assert_eq!(courier.text("g1"), body_of(same));
+    // Different content: B keeps its own, A's becomes a conflict copy.
+    assert_eq!(body_of(&read(vb, "differs.md").unwrap()), "version B\n");
+    assert_eq!(
+        body_of(&read(vb, "differs (conflict).md").unwrap()),
+        "version A\n"
+    );
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// Antivirus scanners and indexers open files without sharing for a moment.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn write_waits_out_a_file_locked_by_another_process() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    remote
+        .create("l1", "locked.md", "---\nid: l1\n---\nbefore\n")
+        .await;
+    eventually("locked.md written", || read(v, "locked.md").is_some()).await;
+    server.flush_vault().await;
+
+    // No sharing at all: reads, writes and renames over it fail with a
+    // sharing violation until the handle is closed.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(v.join("locked.md"))
+        .unwrap();
+    remote
+        .edit("l1", |d| {
+            d.get_text("body").insert(0, "while locked ").unwrap()
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    drop(lock);
+    eventually("write went through after the lock", || {
+        read(v, "locked.md").is_some_and(|s| s.contains("while locked before"))
+    })
+    .await;
+    server.flush_vault().await;
+    assert_eq!(updates(&server), 0, "the retried write echoed back");
+    server.shutdown().await;
+}

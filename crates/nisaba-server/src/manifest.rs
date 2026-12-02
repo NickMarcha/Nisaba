@@ -158,7 +158,8 @@ fn split_ext(path: &str) -> (&str, &str) {
     }
 }
 
-fn free_name(wanted: &str, taken: &BTreeSet<String>) -> String {
+/// `name (2).md`, `name (3).md`, ...: the first name not in `taken` (lower-cased paths).
+pub fn free_name(wanted: &str, taken: &BTreeSet<String>) -> String {
     let (stem, ext) = split_ext(wanted);
     (2..)
         .map(|k| format!("{stem} ({k}){ext}"))
@@ -234,6 +235,43 @@ pub fn add_conflict_copy(manifest: &LoroDoc, copy_id: &str, of: &str, of_path: O
         LoroValue::from("created on two devices with different content"),
     );
     let _ = m.insert("conflictOf", LoroValue::from(notice));
+}
+
+/// Add an entry for a file this device created. Uncommitted.
+pub fn add_file(manifest: &LoroDoc, id: &str, path: &str) {
+    if let Ok(m) = manifest.get_map(FILES).insert_container(id, LoroMap::new()) {
+        let _ = m.insert("path", path);
+        let _ = m.insert("deleted", false);
+    }
+}
+
+/// Change a file's path. Uncommitted. False when there is no entry.
+pub fn set_path(manifest: &LoroDoc, id: &str, path: &str) -> bool {
+    entry_map(manifest, id).is_some_and(|m| m.insert("path", path).is_ok())
+}
+
+/// Mark a file deleted, recording the version of its doc this device had
+/// seen (`at`), or undelete it (`at` is None). Uncommitted.
+pub fn set_deleted(manifest: &LoroDoc, id: &str, at: Option<&VersionVector>) -> bool {
+    let Some(m) = entry_map(manifest, id) else {
+        return false;
+    };
+    let _ = m.insert("deleted", at.is_some());
+    if let Some(vv) = at {
+        let _ = m.insert("deletedAtVersion", vv_to_value(vv));
+    }
+    true
+}
+
+/// Record why a file got another name than the one asked for, as
+/// `key: {wanted, at}` (`collision`, or `reservedName` for Windows names).
+pub fn note_renamed(manifest: &LoroDoc, id: &str, key: &str, wanted: &str) {
+    if let Some(m) = entry_map(manifest, id) {
+        let mut notice = HashMap::new();
+        notice.insert("wanted".to_string(), LoroValue::from(wanted));
+        notice.insert("at".to_string(), LoroValue::from(iso_now().as_str()));
+        let _ = m.insert(key, LoroValue::from(notice));
+    }
 }
 
 /// Current UTC time as `2026-12-02T10:15:30.123Z`.

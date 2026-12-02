@@ -8,8 +8,8 @@
 //!
 //! This matches `spikes/loro-sync/lib.js`, which the browser client follows.
 
-use loro::{LoroDoc, LoroValue, UpdateOptions};
-use nisaba_core::{PropValue, Props, YAML_KEY};
+use loro::{LoroDoc, LoroValue};
+use nisaba_core::{OffsetUnit, PropValue, Props, YAML_KEY};
 
 pub const BODY: &str = "body";
 pub const PROPS: &str = "props";
@@ -100,21 +100,39 @@ fn set_key(v: &PropValue) -> String {
 /// line, properties key by key. Does not commit. Returns false and changes
 /// nothing when the frontmatter cannot be read, since applying that would
 /// remove every property.
-///
-/// The server itself never imports Markdown. This is for tests and for the
-/// desktop file bridge, which will need the same mapping.
 pub fn apply_markdown(doc: &LoroDoc, markdown: &str) -> bool {
     let parsed = nisaba_core::parse(markdown);
     if parsed.error.is_some() {
         return false;
     }
+    apply_parsed(doc, &parsed.props, &parsed.body);
+    true
+}
+
+/// Replace the body text with `new`, line by line: only the lines that
+/// differ are deleted and inserted, so concurrent edits to other lines (and
+/// to the same lines, as whole lines) survive the merge.
+pub fn set_body(doc: &LoroDoc, new: &str) {
     let text = doc.get_text(BODY);
-    if text.to_string() != parsed.body {
-        let _ = text.update_by_line(&parsed.body, UpdateOptions::default());
+    let old = text.to_string();
+    if old == new {
+        return;
     }
+    // Last edit first, so earlier positions stay valid.
+    for e in nisaba_core::text_edits(&old, new, OffsetUnit::Chars)
+        .iter()
+        .rev()
+    {
+        let _ = text.splice(e.pos, e.delete, &e.insert);
+    }
+}
+
+/// Apply parsed properties and body to a doc as minimal edits. Does not commit.
+pub fn apply_parsed(doc: &LoroDoc, props: &Props, body: &str) {
+    set_body(doc, body);
     let current = read_props(doc);
     let scalars = doc.get_map(PROPS);
-    for (k, v) in &parsed.props {
+    for (k, v) in props {
         match v {
             PropValue::List(items) if items.iter().all(PropValue::is_scalar) => {
                 let set = doc.get_map(format!("{SET_PREFIX}{k}").as_str());
@@ -144,7 +162,7 @@ pub fn apply_markdown(doc: &LoroDoc, markdown: &str) -> bool {
         }
     }
     for (k, v) in &current {
-        if parsed.props.contains_key(k) {
+        if props.contains_key(k) {
             continue;
         }
         if scalars.get(k).is_some() {
@@ -156,7 +174,6 @@ pub fn apply_markdown(doc: &LoroDoc, markdown: &str) -> bool {
             }
         }
     }
-    true
 }
 
 #[cfg(test)]

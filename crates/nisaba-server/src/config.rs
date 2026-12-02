@@ -27,6 +27,13 @@ pub struct Config {
     /// Soft limit for all live Loro docs, in bytes. Loro frees caches above it.
     pub loro_memory: Option<u64>,
     pub max_message_bytes: usize,
+    /// Vault mode: keep this folder and the workspace in step both ways,
+    /// instead of writing the Markdown copy.
+    pub vault_dir: Option<PathBuf>,
+    /// How long the vault watcher waits for a burst of file events to end.
+    pub vault_watch_debounce: Duration,
+    /// Wait this long after a vault file disappears before deleting its doc.
+    pub vault_delete_grace: Duration,
 }
 
 impl Default for Config {
@@ -46,6 +53,9 @@ impl Default for Config {
             busy_timeout: Duration::from_secs(5),
             loro_memory: None,
             max_message_bytes: 256 << 20,
+            vault_dir: None,
+            vault_watch_debounce: Duration::from_millis(100),
+            vault_delete_grace: Duration::from_millis(500),
         }
     }
 }
@@ -119,6 +129,9 @@ impl Config {
             max_message_bytes: (num("NISABA_MAX_MESSAGE_MB", (d.max_message_bytes >> 20) as u64)?
                 as usize)
                 << 20,
+            vault_dir: var("NISABA_VAULT_DIR").map(PathBuf::from),
+            vault_watch_debounce: d.vault_watch_debounce,
+            vault_delete_grace: d.vault_delete_grace,
         })
     }
 }
