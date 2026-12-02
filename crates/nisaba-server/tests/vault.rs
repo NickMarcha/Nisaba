@@ -4,100 +4,13 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Duration;
 
 use common::*;
 use loro::ToJson;
 use nisaba_server::protocol::MANIFEST_ID;
-use nisaba_server::{Config, RunningServer};
-
-fn tmp() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
-}
-
-fn vault_config(data: &Path, vault: &Path) -> Config {
-    Config {
-        vault_dir: Some(vault.to_path_buf()),
-        vault_watch_debounce: Duration::from_millis(30),
-        vault_delete_grace: Duration::from_millis(300),
-        ..config(data)
-    }
-}
-
-fn file(vault: &Path, rel: &str) -> PathBuf {
-    vault.join(rel)
-}
-
-fn read(vault: &Path, rel: &str) -> Option<String> {
-    std::fs::read_to_string(file(vault, rel)).ok()
-}
-
-fn write(vault: &Path, rel: &str, content: &str) {
-    let p = file(vault, rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, content).unwrap();
-}
-
-fn id_in(content: &str) -> Option<String> {
-    let p = nisaba_core::parse(content);
-    match p.props.get("id") {
-        Some(nisaba_core::PropValue::String(s)) => Some(s.clone()),
-        _ => None,
-    }
-}
-
-fn body_of(content: &str) -> String {
-    nisaba_core::parse(content).body
-}
-
-/// File names in a folder, as the file system spells them.
-fn names(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir)
-        .map(|it| {
-            it.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    v.sort();
-    v
-}
-
-/// Keep the client's socket served while waiting for `cond`.
-async fn until(c: &mut Client, what: &str, cond: impl Fn(&Client) -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !cond(c) {
-        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
-        if c.online() {
-            c.pump_for(Duration::from_millis(25)).await;
-        } else {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-}
-
-/// Wait on something outside any client.
-async fn eventually(what: &str, cond: impl Fn() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !cond() {
-        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
-fn path_of(c: &Client, id: &str) -> Option<String> {
-    c.entries()
-        .get(id)
-        .and_then(|e| e.live_path().map(str::to_string))
-}
-
-fn id_at(c: &Client, path: &str) -> Option<String> {
-    c.entries()
-        .iter()
-        .find(|(_, e)| e.live_path() == Some(path))
-        .map(|(id, _)| id.clone())
-}
+use nisaba_server::RunningServer;
 
 fn updates(s: &RunningServer) -> u64 {
     s.vault().unwrap().stats.updates()

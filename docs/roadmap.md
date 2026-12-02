@@ -31,7 +31,7 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
    - test against a real `wss://` server and through a proxy; only `ws://` is tested
    - a doc replaced by the upstream's version (duplicate creation) drops the local history of the losing version from that doc; the content lives on in the conflict copy
    - first sync of a large workspace is one `sync` message (381 KB for 2,000 docs); split it for very large vaults
-4. A test harness with scripted clients that go offline, edit, rename, delete and reconnect. Port the spike checks into it. No feature work until it passes.
+4. ~~A test harness with scripted clients that go offline, edit, rename, delete and reconnect. Port the spike checks into it.~~ Done: `crates/nisaba-server/tests/common/` with the spike checks in `tests/scenarios.rs` and a seeded soak test in `tests/soak.rs` (see `tests/README.md`); the browser checks A1–A6 and B0–B3 wait for Phase 2.
 
 ## Phase 2: web client
 

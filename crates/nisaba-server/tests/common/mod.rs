@@ -1,13 +1,40 @@
-//! Test client and helpers. The client keeps one Loro doc per id, like the
-//! browser will, and speaks the protocol over tokio-tungstenite.
-#![allow(dead_code)]
+//! The test harness, shared by every integration test.
+//!
+//! - this file: the scripted [`Client`], which keeps one Loro doc per id like
+//!   the browser will, speaks the protocol over tokio-tungstenite, and can go
+//!   offline, keep editing, and reconnect
+//! - [`server`]: a server on a temp data dir that can be stopped and started
+//!   again on the same data, in single or vault mode
+//! - [`process`]: the server binary as a child process, for hard kills
+//! - [`net`]: a remote server and two desktop servers with it as upstream
+//! - [`disk`]: reading and changing vault files the way editors and agents do
+//! - [`wait`]: waiting on a condition with a deadline
+//! - [`check`]: convergence and manifest invariants
+//! - [`conflicts`]: what a client should flag after reconnecting
+//! - [`rng`]: a small seeded random generator for the soak test
+#![allow(dead_code, unused_imports)]
+
+pub mod check;
+pub mod conflicts;
+pub mod disk;
+pub mod net;
+pub mod process;
+pub mod rng;
+pub mod server;
+pub mod wait;
+
+pub use check::*;
+pub use disk::*;
+pub use net::*;
+pub use server::*;
+pub use wait::*;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use loro::{ExportMode, LoroDoc, LoroMap, VersionVector};
+use loro::{CommitOptions, ExportMode, LoroDoc, LoroMap, VersionVector};
 use nisaba_server::protocol::{self, ClientMsg, ServerMsg, MANIFEST_ID};
 use nisaba_server::{manifest, Config, RunningServer};
 use tokio::net::TcpStream;
@@ -82,8 +109,20 @@ pub struct Client {
     /// Every non-update message received, in order.
     pub log: Vec<ServerMsg>,
     pub closed: Option<(u16, String)>,
+    /// Each doc's version when the client last went offline: the base for
+    /// [`conflicts`] after it reconnects.
+    pub synced: BTreeMap<String, VersionVector>,
     ws: Option<Ws>,
     next_ref: u64,
+}
+
+/// What a client keeps on disk between runs: its docs, `last_seq` and the
+/// docs it changed offline.
+#[derive(Clone)]
+pub struct Saved {
+    pub docs: Vec<(String, Vec<u8>)>,
+    pub last_seq: i64,
+    pub dirty: BTreeSet<String>,
 }
 
 impl Client {
@@ -97,9 +136,40 @@ impl Client {
             stats: Stats::default(),
             log: Vec::new(),
             closed: None,
+            synced: BTreeMap::new(),
             ws: None,
             next_ref: 1,
         }
+    }
+
+    /// Save what a client keeps on disk, as snapshots.
+    pub fn persist(&self) -> Saved {
+        Saved {
+            docs: self
+                .docs
+                .iter()
+                .map(|(id, d)| (id.clone(), d.export(ExportMode::Snapshot).unwrap()))
+                .collect(),
+            last_seq: self.last_seq,
+            dirty: self.dirty.clone(),
+        }
+    }
+
+    /// A client started again from what it saved, offline. Its docs get new
+    /// peer ids, as after a page reload.
+    pub fn restore(name: &str, url: &str, saved: &Saved) -> Client {
+        let mut c = Client::new(name, url);
+        for (id, bytes) in &saved.docs {
+            c.doc(id).import(bytes).expect("saved snapshot imports");
+        }
+        c.last_seq = saved.last_seq;
+        c.dirty = saved.dirty.clone();
+        c
+    }
+
+    /// True when the client has the doc with some content in it.
+    pub fn has(&self, id: &str) -> bool {
+        self.docs.get(id).is_some_and(|d| !d.oplog_vv().is_empty())
     }
 
     pub fn online(&self) -> bool {
@@ -205,8 +275,25 @@ impl Client {
     }
 
     pub async fn disconnect(&mut self) {
+        self.remember_synced();
         if let Some(mut ws) = self.ws.take() {
             let _ = ws.close(None).await;
+        }
+    }
+
+    /// Drop the socket without a close frame, like a laptop losing its network.
+    pub fn drop_socket(&mut self) {
+        self.remember_synced();
+        self.ws = None;
+    }
+
+    fn remember_synced(&mut self) {
+        if self.ws.is_some() {
+            self.synced = self
+                .docs
+                .iter()
+                .map(|(id, d)| (id.clone(), d.oplog_vv()))
+                .collect();
         }
     }
 
@@ -219,6 +306,7 @@ impl Client {
             let data = match next {
                 Some(Ok(Message::Binary(b))) => b,
                 Some(Ok(Message::Close(frame))) => {
+                    self.remember_synced();
                     self.closed = Some(frame.map_or((1005, String::new()), |f| {
                         (u16::from(f.code), f.reason.to_string())
                     }));
@@ -227,6 +315,7 @@ impl Client {
                 }
                 Some(Ok(_)) => continue,
                 Some(Err(_)) | None => {
+                    self.remember_synced();
                     self.closed.get_or_insert((1006, String::new()));
                     self.ws = None;
                     return None;
@@ -337,10 +426,23 @@ impl Client {
         id: &str,
         f: impl FnOnce(&LoroDoc),
     ) -> (Vec<u8>, Option<ServerMsg>) {
+        self.edit_as(id, None, f).await
+    }
+
+    /// [`Client::edit`] with a commit message, as history shows it.
+    pub async fn edit_as(
+        &mut self,
+        id: &str,
+        msg: Option<&str>,
+        f: impl FnOnce(&LoroDoc),
+    ) -> (Vec<u8>, Option<ServerMsg>) {
         let doc = self.doc(id);
         let before = doc.oplog_vv();
         f(doc);
-        doc.commit();
+        match msg {
+            Some(m) => doc.commit_with(CommitOptions::new().commit_msg(m)),
+            None => doc.commit(),
+        }
         let bytes = doc.export(ExportMode::updates(&before)).unwrap();
         if !self.online() {
             self.dirty.insert(id.to_string());
@@ -348,6 +450,59 @@ impl Client {
         }
         let reply = self.send_update(id, &bytes).await;
         (bytes, Some(reply))
+    }
+
+    // ---- body and property helpers ----
+
+    /// Type text at the end of the body.
+    pub async fn append(&mut self, id: &str, text: &str) {
+        let text = text.to_string();
+        self.edit(id, move |d| {
+            let t = d.get_text("body");
+            t.insert(t.len_unicode(), &text).unwrap();
+        })
+        .await;
+    }
+
+    /// Type text at a character position in the body.
+    pub async fn type_at(&mut self, id: &str, pos: usize, text: &str) {
+        let text = text.to_string();
+        self.edit(id, move |d| d.get_text("body").insert(pos, &text).unwrap())
+            .await;
+    }
+
+    /// Set a scalar property.
+    pub async fn set_prop(&mut self, id: &str, key: &str, value: &str) {
+        let (key, value) = (key.to_string(), value.to_string());
+        self.edit(id, move |d| {
+            d.get_map("props").insert(&key, value.as_str()).unwrap();
+        })
+        .await;
+    }
+
+    /// Add a value to a list property such as `tags`.
+    pub async fn add_to_list(&mut self, id: &str, key: &str, value: &str) {
+        let (key, value) = (format!("set:{key}"), value.to_string());
+        self.edit(id, move |d| {
+            d.get_map(key.as_str()).insert(&value, true).unwrap();
+        })
+        .await;
+    }
+
+    /// Replace the body line by line, as an import from a file does.
+    pub async fn set_body(&mut self, id: &str, body: &str) {
+        let body = body.to_string();
+        self.edit(id, move |d| nisaba_server::docmodel::set_body(d, &body))
+            .await;
+    }
+
+    /// Apply a whole Markdown file to the doc, line by line, as the bridge does.
+    pub async fn apply_markdown(&mut self, id: &str, msg: Option<&str>, md: &str) {
+        let md = md.to_string();
+        self.edit_as(id, msg, move |d| {
+            assert!(nisaba_server::docmodel::apply_markdown(d, &md))
+        })
+        .await;
     }
 
     // ---- manifest helpers ----
@@ -402,6 +557,25 @@ impl Client {
         .await;
         self.add_file(id, path).await;
     }
+}
+
+/// The live path of `id` in the client's manifest.
+pub fn path_of(c: &Client, id: &str) -> Option<String> {
+    c.entries()
+        .get(id)
+        .and_then(|e| e.live_path().map(str::to_string))
+}
+
+/// The live id at `path` in the client's manifest.
+pub fn id_at(c: &Client, path: &str) -> Option<String> {
+    c.entries()
+        .iter()
+        .find(|(_, e)| e.live_path() == Some(path))
+        .map(|(id, _)| id.clone())
+}
+
+pub fn tmp() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
 }
 
 pub fn close_code(c: CloseCode) -> u16 {

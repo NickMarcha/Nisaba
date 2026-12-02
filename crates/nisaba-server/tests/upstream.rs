@@ -5,138 +5,12 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::*;
 use nisaba_server::protocol::MANIFEST_ID;
-use nisaba_server::{Config, RunningServer};
-
-/// Convergence across three servers takes a few hops; allow more than `WAIT`.
-const SLOW: Duration = Duration::from_secs(60);
-
-fn tmp() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
-}
-
-fn local_config(data: &Path, vault: &Path, upstream: &Proxy) -> Config {
-    Config {
-        vault_dir: Some(vault.to_path_buf()),
-        vault_watch_debounce: Duration::from_millis(30),
-        vault_delete_grace: Duration::from_millis(300),
-        upstream_url: Some(upstream.url()),
-        upstream_token: Some(TOKEN.into()),
-        upstream_backoff_min: Duration::from_millis(50),
-        upstream_backoff_max: Duration::from_millis(300),
-        ..config(data)
-    }
-}
-
-fn read(vault: &Path, rel: &str) -> Option<String> {
-    std::fs::read_to_string(vault.join(rel)).ok()
-}
-
-fn write(vault: &Path, rel: &str, content: &str) {
-    let p = vault.join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, content).unwrap();
-}
-
-fn id_in(content: &str) -> Option<String> {
-    match nisaba_core::parse(content).props.get("id") {
-        Some(nisaba_core::PropValue::String(s)) => Some(s.clone()),
-        _ => None,
-    }
-}
-
-fn prop(content: &str, key: &str) -> Option<String> {
-    match nisaba_core::parse(content).props.get(key) {
-        Some(nisaba_core::PropValue::String(s)) => Some(s.clone()),
-        _ => None,
-    }
-}
-
-fn body_of(content: &str) -> String {
-    nisaba_core::parse(content).body
-}
-
-fn md_names(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir)
-        .map(|it| {
-            it.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.ends_with(".md"))
-                .collect()
-        })
-        .unwrap_or_default();
-    v.sort();
-    v
-}
-
-async fn eventually(what: &str, cond: impl Fn() -> bool) {
-    let deadline = Instant::now() + SLOW;
-    while !cond() {
-        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
-async fn until(c: &mut Client, what: &str, cond: impl Fn(&Client) -> bool) {
-    let deadline = Instant::now() + SLOW;
-    while !cond(c) {
-        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
-        c.pump_for(Duration::from_millis(25)).await;
-    }
-}
-
-fn id_at(c: &Client, path: &str) -> Option<String> {
-    c.entries()
-        .iter()
-        .find(|(_, e)| e.live_path() == Some(path))
-        .map(|(id, _)| id.clone())
-}
-
-fn sql(db: &PathBuf, q: &str) -> i64 {
-    let conn = rusqlite::Connection::open(db).unwrap();
-    conn.query_row(q, [], |r| r.get(0)).unwrap()
-}
-
-/// Highest seq R has handed out: grows with every update R stores.
-fn r_head(net: &Net) -> i64 {
-    sql(
-        &db_file(net.dr.path()),
-        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'updates'), 0)",
-    )
-}
-
-/// Wait until `s` has exactly `n` docs waiting to go upstream.
-async fn wait_pending(s: &RunningServer, n: usize) {
-    let deadline = Instant::now() + SLOW;
-    loop {
-        let p = pending(s).await;
-        if p == n {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "pending stayed at {p}, wanted {n}"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
-/// Wait until a local edit is imported and waits to go upstream.
-async fn wait_some_pending(s: &RunningServer) -> usize {
-    let deadline = Instant::now() + SLOW;
-    loop {
-        let p = pending(s).await;
-        if p > 0 {
-            return p;
-        }
-        assert!(Instant::now() < deadline, "nothing became pending");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
+use nisaba_server::RunningServer;
 
 async fn status(s: &RunningServer) -> serde_json::Value {
     get_json(s.addr, "/api/upstream/status").await
@@ -144,101 +18,6 @@ async fn status(s: &RunningServer) -> serde_json::Value {
 
 async fn pending(s: &RunningServer) -> usize {
     s.upstream().unwrap().pending().await
-}
-
-struct Net {
-    dr: tempfile::TempDir,
-    da: tempfile::TempDir,
-    /// B's data folder, kept until the end.
-    _db: tempfile::TempDir,
-    va: tempfile::TempDir,
-    vb: tempfile::TempDir,
-    r: RunningServer,
-    a: Option<RunningServer>,
-    b: RunningServer,
-    pa: Proxy,
-    pb: Proxy,
-}
-
-impl Net {
-    async fn start() -> Net {
-        Net::start_with(|_| {}).await
-    }
-
-    /// `prepare` runs on A's vault folder before A starts.
-    async fn start_with(prepare: impl FnOnce(&Path)) -> Net {
-        let (dr, da, db, va, vb) = (tmp(), tmp(), tmp(), tmp(), tmp());
-        let r = start(config(dr.path())).await;
-        let pa = Proxy::start(r.addr).await;
-        let pb = Proxy::start(r.addr).await;
-        prepare(va.path());
-        let a = start(local_config(da.path(), va.path(), &pa)).await;
-        let b = start(local_config(db.path(), vb.path(), &pb)).await;
-        let net = Net {
-            dr,
-            da,
-            _db: db,
-            va,
-            vb,
-            r,
-            a: Some(a),
-            b,
-            pa,
-            pb,
-        };
-        eventually("A and B connected", || {
-            net.a().upstream().unwrap().connected() && net.b.upstream().unwrap().connected()
-        })
-        .await;
-        net
-    }
-
-    fn a(&self) -> &RunningServer {
-        self.a.as_ref().unwrap()
-    }
-
-    fn va(&self) -> &Path {
-        self.va.path()
-    }
-
-    fn vb(&self) -> &Path {
-        self.vb.path()
-    }
-
-    async fn restart_a(&mut self) {
-        self.a.take().unwrap().shutdown().await;
-        self.a = Some(start(local_config(self.da.path(), self.va.path(), &self.pa)).await);
-    }
-
-    async fn flush(&self) {
-        self.a().flush_vault().await;
-        self.b.flush_vault().await;
-    }
-
-    async fn observer(&self) -> Client {
-        let mut c = Client::new("observer", &url(&self.r));
-        c.connect().await.unwrap();
-        c
-    }
-
-    async fn shutdown(mut self) {
-        self.a.take().unwrap().shutdown().await;
-        self.b.shutdown().await;
-        self.r.shutdown().await;
-    }
-}
-
-/// R's update count stays the same for a while: nothing is bouncing
-/// between the servers.
-async fn assert_quiet(net: &Net) {
-    net.flush().await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let before = r_head(net);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    net.flush().await;
-    let after = r_head(net);
-    println!("R head seq over 1.5 s: {before} -> {after}");
-    assert_eq!(before, after, "updates keep arriving at R: an echo loop");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -289,7 +68,7 @@ async fn an_edit_in_a_appears_in_b() {
     );
     assert_quiet(&net).await;
     assert_eq!(pending(net.a()).await, 0);
-    assert_eq!(pending(&net.b).await, 0);
+    assert_eq!(pending(net.b()).await, 0);
     net.shutdown().await;
 }
 
@@ -305,7 +84,7 @@ async fn offline_edits_on_both_devices_converge() {
     net.pa.cut();
     net.pb.cut();
     eventually("both offline", || {
-        !net.a().upstream().unwrap().connected() && !net.b.upstream().unwrap().connected()
+        !net.a().upstream().unwrap().connected() && !net.b().upstream().unwrap().connected()
     })
     .await;
 
@@ -383,7 +162,7 @@ async fn offline_edits_on_both_devices_converge() {
 
     assert_quiet(&net).await;
     assert_eq!(pending(net.a()).await, 0);
-    assert_eq!(pending(&net.b).await, 0);
+    assert_eq!(pending(net.b()).await, 0);
     net.shutdown().await;
 }
 
@@ -393,7 +172,7 @@ async fn same_path_created_offline_on_both_devices() {
     net.pa.cut();
     net.pb.cut();
     eventually("both offline", || {
-        !net.a().upstream().unwrap().connected() && !net.b.upstream().unwrap().connected()
+        !net.a().upstream().unwrap().connected() && !net.b().upstream().unwrap().connected()
     })
     .await;
     write(net.va(), "untitled.md", "Written on A.\n");
@@ -470,7 +249,7 @@ async fn delete_on_a_while_b_edits_offline_brings_the_file_back() {
     let id = id_in(&read(net.va(), "x.md").unwrap()).unwrap();
 
     net.pb.cut();
-    eventually("B offline", || !net.b.upstream().unwrap().connected()).await;
+    eventually("B offline", || !net.b().upstream().unwrap().connected()).await;
     std::fs::remove_file(net.va().join("x.md")).unwrap();
     let mut obs = net.observer().await;
     until(&mut obs, "delete on R", |c| {
@@ -483,8 +262,8 @@ async fn delete_on_a_while_b_edits_offline_brings_the_file_back() {
         "x.md",
         &b_file.replace("Keep me.", "Keep me. Edited on B."),
     );
-    wait_some_pending(&net.b).await;
-    net.b.flush_vault().await;
+    wait_some_pending(net.b()).await;
+    net.b().flush_vault().await;
 
     net.pb.restore();
     until(&mut obs, "restored on R", |c| {
@@ -612,7 +391,7 @@ async fn same_id_adopted_with_different_content_on_both_devices() {
     net.pa.cut();
     net.pb.cut();
     eventually("both offline", || {
-        !net.a().upstream().unwrap().connected() && !net.b.upstream().unwrap().connected()
+        !net.a().upstream().unwrap().connected() && !net.b().upstream().unwrap().connected()
     })
     .await;
     // The same file from git, changed differently on each machine before

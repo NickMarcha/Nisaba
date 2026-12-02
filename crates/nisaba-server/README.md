@@ -209,4 +209,6 @@ cargo clippy --all-targets -- -D warnings
 cargo test --test js_interop -- --ignored --nocapture   # needs Node and loro-crdt
 ```
 
+[tests/README.md](tests/README.md) describes the test harness in `tests/common/`, the spike checks in `tests/scenarios.rs`, the soak test in `tests/soak.rs`, and how to run them.
+
 The integration tests in `tests/sync.rs` start a server on a random port and connect clients built on the `loro` crate. `tests/vault.rs` runs servers in vault mode on temporary folders and edits the files the way editors, agents and git do, with the test client standing in for other devices. `tests/upstream.rs` runs three servers: a remote one and two local ones in vault mode with it as their upstream, behind TCP proxies the tests cut and restore to take a device offline. The JavaScript test starts the server and runs `tests/interop.mjs` with `loro-crdt` from `spikes/loro-sync/node_modules`, or from the folder in `LORO_CRDT`.

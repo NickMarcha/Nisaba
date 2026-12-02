@@ -16,10 +16,6 @@ fn rows(data: &std::path::Path, sql: &str) -> i64 {
     c.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
-fn tmp() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn two_clients_converge_on_concurrent_body_and_property_edits() {
     let dir = tmp();
@@ -64,93 +60,6 @@ async fn two_clients_converge_on_concurrent_body_and_property_edits() {
         "---\nid: n1\nowner: \"[[Theo]]\"\nstatus: review\ntags:\n  - ai\n  - rust\n  - sync\n---\nA: first line\nsecond line\nB was here\n"
     );
     server.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn reconnect_with_last_seq_5000_docs_20_changed() {
-    let dir = tmp();
-    let server = start(config(dir.path())).await;
-    let body = |i: usize| {
-        format!(
-            "# Note {i}\n\n{}\n",
-            "Some text about the topic of this note. ".repeat(40)
-        )
-    };
-
-    // Seed 5,000 docs offline, then connect: one hello, one push.
-    let mut seeder = Client::new("seeder", &url(&server));
-    let t = Instant::now();
-    for i in 0..5000 {
-        let id = format!("doc{i:05}");
-        let md = format!("---\nid: {id}\n---\n{}", body(i));
-        seeder
-            .edit(&id, |d| {
-                assert!(nisaba_server::docmodel::apply_markdown(d, &md))
-            })
-            .await;
-        seeder.add_file(&id, &format!("note-{i}.md")).await;
-    }
-    let build = t.elapsed();
-    let t = Instant::now();
-    let seed = seeder.connect().await.unwrap();
-    println!(
-        "seed: built 5,000 docs in {build:?}, handshake {:?}, {seed:?}",
-        t.elapsed()
-    );
-
-    // A second device syncs everything from scratch.
-    let mut laptop = Client::new("laptop", &url(&server));
-    let t = Instant::now();
-    let full = laptop.connect().await.unwrap();
-    println!("fresh full sync: {:?}, {full:?}", t.elapsed());
-    assert_eq!(laptop.docs.len(), 5001);
-    assert_eq!(laptop.text("doc04999"), seeder.text("doc04999"));
-
-    // The laptop goes offline and edits 20 docs; the seeder edits 20 others.
-    laptop.disconnect().await;
-    for i in 0..20 {
-        laptop
-            .edit(&format!("doc{i:05}"), |d| {
-                d.get_text("body")
-                    .insert(0, "Edited on the laptop. ")
-                    .unwrap()
-            })
-            .await;
-    }
-    for i in 100..120 {
-        seeder
-            .edit(&format!("doc{i:05}"), |d| {
-                d.get_text("body").insert(0, "Edited online. ").unwrap()
-            })
-            .await;
-    }
-    let t = Instant::now();
-    let re = laptop.connect().await.unwrap();
-    let took = t.elapsed();
-    println!(
-        "RECONNECT 5,000 docs, 20 changed offline + 20 changed by others: {took:?}, {} msgs out, {} msgs in, {} bytes up, {} bytes down",
-        re.msgs_out, re.msgs_in, re.bytes_out, re.bytes_in
-    );
-    assert!(re.msgs_out + re.msgs_in <= 4, "{re:?}");
-    assert!(re.bytes_out < 20_000, "{re:?}");
-    for i in 100..120 {
-        assert!(laptop
-            .text(&format!("doc{i:05}"))
-            .starts_with("Edited online. "));
-    }
-    assert!(
-        seeder
-            .pump_until(|c| (0..20).all(|i| c
-                .text(&format!("doc{i:05}"))
-                .starts_with("Edited on the laptop. ")))
-            .await
-    );
-    let t = Instant::now();
-    server.flush_markdown().await;
-    println!("markdown flush: {:?}", t.elapsed());
-    let t = Instant::now();
-    server.shutdown().await;
-    println!("shutdown: {:?}", t.elapsed());
 }
 
 #[tokio::test(flavor = "multi_thread")]
