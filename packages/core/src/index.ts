@@ -12,6 +12,26 @@ export interface Block {
   properties?: Record<string, unknown>;
 }
 
+export interface PropertyDef {
+  type: 'text' | 'number' | 'date' | 'select' | 'multi_select' | 'relation' | 'checkbox';
+  options?: string[];
+  target_type?: string;
+}
+
+export interface Schema {
+  name: string;
+  version: number;
+  properties: Record<string, PropertyDef>;
+}
+
+export interface ViewConfig {
+  viewType: 'table' | 'kanban' | 'calendar';
+  typeFilter: string;
+  groupBy?: string;
+  dateProperty?: string;
+  columns?: string[];
+}
+
 export interface Relation {
   sourceId: string;
   targetId: string;

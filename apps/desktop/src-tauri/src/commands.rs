@@ -1,9 +1,11 @@
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use tauri::command;
+use tauri::{command, AppHandle, Manager};
 use walkdir::WalkDir;
 
 use crate::indexer;
+use crate::schema;
 use crate::watcher;
 
 #[derive(serde::Serialize)]
@@ -13,6 +15,7 @@ pub struct IndexedBlock {
     pub block_index: i32,
     pub block_type: Option<String>,
     pub content: String,
+    pub properties: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -21,6 +24,23 @@ pub struct IndexedLink {
     pub target: String,
     /// Present for frontmatter relations (e.g. "assignee"); null for body wikilinks.
     pub relation_key: Option<String>,
+}
+
+/// Append a log line from the frontend. Log file: app_log_dir/nisaba-desktop.log
+#[command]
+pub fn log_from_frontend(app: AppHandle, line: String) -> Result<(), String> {
+    let dir = app.path().app_log_dir().map_err(|e| e.to_string())?;
+    let path = dir.join("nisaba-desktop.log");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    writeln!(f, "{}", line).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[command]
@@ -92,6 +112,71 @@ pub fn index_vault(vault_path: String) -> Result<(), String> {
 }
 
 #[command]
+pub fn load_schemas(vault_path: String) -> Result<std::collections::HashMap<String, schema::Schema>, String> {
+    Ok(schema::load_schemas(Path::new(&vault_path)))
+}
+
+#[command]
+pub fn load_view_config(vault_path: String) -> Result<Option<String>, String> {
+    let path = Path::new(&vault_path).join(".nisaba").join("views.json");
+    if path.exists() {
+        fs::read_to_string(&path).map(Some).map_err(|e| e.to_string())
+    } else {
+        Ok(None)
+    }
+}
+
+#[command]
+pub fn save_view_config(vault_path: String, config_json: String) -> Result<(), String> {
+    let nisaba_dir = Path::new(&vault_path).join(".nisaba");
+    fs::create_dir_all(&nisaba_dir).map_err(|e| e.to_string())?;
+    let path = nisaba_dir.join("views.json");
+    fs::write(&path, config_json).map_err(|e| e.to_string())
+}
+
+#[command]
+pub fn update_block_property(
+    file_path: String,
+    key: String,
+    value: String,
+) -> Result<(), String> {
+    let content = fs::read_to_string(&file_path).map_err(|e| e.to_string())?;
+    let (fm_str, body) = if content.trim_start().starts_with("---") {
+        let rest = &content[content.find("---").unwrap() + 3..];
+        let end = rest.find("\n---").ok_or("malformed frontmatter")?;
+        let fm_str = rest[..end].trim();
+        let body = rest[end + 4..].trim_start();
+        (fm_str.to_string(), body.to_string())
+    } else {
+        return Err("No frontmatter found".into());
+    };
+
+    let mut fm: serde_yaml::Value = serde_yaml::from_str(&fm_str).map_err(|e| e.to_string())?;
+    let map = fm.as_mapping_mut().ok_or("Frontmatter is not a mapping")?;
+
+    let value_yaml: serde_yaml::Value = if value.starts_with('[') {
+        serde_yaml::from_str(&value).map_err(|e| e.to_string())?
+    } else if value == "true" || value == "false" {
+        serde_yaml::Value::Bool(value == "true")
+    } else if value.parse::<i64>().is_ok() {
+        serde_yaml::Value::Number(serde_yaml::Number::from(value.parse::<i64>().unwrap()))
+    } else if value.parse::<f64>().is_ok() {
+        serde_yaml::Value::Number(serde_yaml::Number::from(value.parse::<f64>().unwrap()))
+    } else {
+        serde_yaml::Value::String(value)
+    };
+
+    map.insert(
+        serde_yaml::Value::String(key.clone()),
+        value_yaml,
+    );
+
+    let new_fm = serde_yaml::to_string(&fm).map_err(|e| e.to_string())?;
+    let full_content = format!("---\n{}---\n{}", new_fm.trim(), body);
+    fs::write(&file_path, full_content).map_err(|e| e.to_string())
+}
+
+#[command]
 pub fn query_blocks(vault_path: String, block_type: Option<String>) -> Result<Vec<IndexedBlock>, String> {
     let db_path = Path::new(&vault_path).join("index.db");
     if !db_path.exists() {
@@ -100,7 +185,7 @@ pub fn query_blocks(vault_path: String, block_type: Option<String>) -> Result<Ve
     let conn = rusqlite::Connection::open(&db_path).map_err(|e| e.to_string())?;
     let blocks: Vec<IndexedBlock> = match block_type {
         Some(t) => conn
-            .prepare("SELECT id, file_path, block_index, type, content FROM blocks WHERE type = ?1 ORDER BY file_path, block_index")
+            .prepare("SELECT id, file_path, block_index, type, content, properties FROM blocks WHERE type = ?1 ORDER BY file_path, block_index")
             .map_err(|e| e.to_string())?
             .query_map(rusqlite::params![t], |row| {
                 Ok(IndexedBlock {
@@ -109,13 +194,14 @@ pub fn query_blocks(vault_path: String, block_type: Option<String>) -> Result<Ve
                     block_index: row.get(2)?,
                     block_type: row.get(3)?,
                     content: row.get(4)?,
+                    properties: row.get(5)?,
                 })
             })
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?,
         None => conn
-            .prepare("SELECT id, file_path, block_index, type, content FROM blocks ORDER BY file_path, block_index")
+            .prepare("SELECT id, file_path, block_index, type, content, properties FROM blocks ORDER BY file_path, block_index")
             .map_err(|e| e.to_string())?
             .query_map([], |row| {
                 Ok(IndexedBlock {
@@ -124,6 +210,7 @@ pub fn query_blocks(vault_path: String, block_type: Option<String>) -> Result<Ve
                     block_index: row.get(2)?,
                     block_type: row.get(3)?,
                     content: row.get(4)?,
+                    properties: row.get(5)?,
                 })
             })
             .map_err(|e| e.to_string())?

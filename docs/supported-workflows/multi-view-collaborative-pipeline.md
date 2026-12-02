@@ -76,12 +76,18 @@ When a topic moves to "recorded":
 | Kanban, calendar views | Architecture: "Possible views: tables, kanban, calendar, graph" |
 | Role-specific views | Per-user view preferences; same query layer, different filters/grouping |
 
-## Gaps / Requirements
+## Implementation Status
 
-1. **View persistence per user** — Each person saves their preferred view (kanban vs calendar vs board) and filters. Not yet specified in architecture.
-2. **Status-change automations** — Triggers on property change (e.g. status → "recorded") to set other fields. Not in MVP; could be plugin or future feature.
-3. **Multi-entity relations** — Topics linking to brands as a separate table. Nisaba uses wikilinks and frontmatter; schema design for many-to-many needs to be explicit.
-4. **Collaboration scale** — Video describes 6 people. Nisaba sync server supports collaboration; scale limits not yet defined.
+| Requirement | Status |
+|-------------|--------|
+| View persistence per user | Implemented: `vault/.nisaba/views.json` stores viewType, columns, groupBy, dateProperty |
+| Table view with dynamic columns | Implemented |
+| Kanban view with drag-and-drop | Implemented |
+| Calendar view with configurable date field | Implemented |
+| Inline property editing | Implemented (double-click cell in table) |
+| User-defined property schemas | Implemented: `vault/schemas/{core,plugin,userdefined}/` |
+| Status-change automations | Not in MVP; future/plugin |
+| Multi-entity relations | Wikilinks and frontmatter; many-to-many via array of `[[links]]` |
 
 ## Design Takeaway
 

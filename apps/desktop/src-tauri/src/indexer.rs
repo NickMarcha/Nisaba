@@ -4,6 +4,8 @@ use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::schema;
+
 #[derive(Debug, Default, Deserialize)]
 struct Frontmatter {
     #[serde(rename = "block_ids")]
@@ -97,7 +99,69 @@ fn split_blocks(body: &str) -> Vec<String> {
         .collect()
 }
 
+/// Extract properties from raw frontmatter for indexing. Excludes reserved keys.
+/// Returns JSON object suitable for blocks.properties.
+fn extract_properties(raw_fm: &serde_yaml::Value) -> Option<serde_json::Value> {
+    let map = raw_fm.as_mapping()?;
+    let mut props = serde_json::Map::new();
+    for (k, v) in map {
+        let key = k.as_str()?.to_string();
+        if schema::is_reserved_key(&key) {
+            continue;
+        }
+        if let Some(val) = yaml_value_to_json(v) {
+            props.insert(key, val);
+        }
+    }
+    if props.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(props))
+    }
+}
+
+/// Convert YAML value to JSON, handling wikilinks for relations.
+fn yaml_value_to_json(v: &serde_yaml::Value) -> Option<serde_json::Value> {
+    match v {
+        serde_yaml::Value::String(s) => {
+            if let Some(target) = extract_wikilink_target(s) {
+                Some(serde_json::Value::String(target))
+            } else {
+                Some(serde_json::Value::String(s.clone()))
+            }
+        }
+        serde_yaml::Value::Bool(b) => Some(serde_json::Value::Bool(*b)),
+        serde_yaml::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(serde_json::Value::Number(serde_json::Number::from(i)))
+            } else if let Some(f) = n.as_f64() {
+                serde_json::Number::from_f64(f).map(serde_json::Value::Number)
+            } else {
+                None
+            }
+        }
+        serde_yaml::Value::Sequence(seq) => {
+            let arr: Vec<serde_json::Value> = seq
+                .iter()
+                .filter_map(|item| {
+                    if let Some(s) = item.as_str() {
+                        extract_wikilink_target(s)
+                            .map(serde_json::Value::String)
+                            .or(Some(serde_json::Value::String(s.to_string())))
+                    } else {
+                        yaml_value_to_json(item)
+                    }
+                })
+                .collect();
+            Some(serde_json::Value::Array(arr))
+        }
+        serde_yaml::Value::Null => None,
+        _ => None,
+    }
+}
+
 pub fn index_vault(vault_path: &Path) -> Result<PathBuf, String> {
+    schema::init_vault_schemas(vault_path)?;
     let db_path = vault_path.join("index.db");
     let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
 
@@ -165,6 +229,9 @@ pub fn index_vault(vault_path: &Path) -> Result<PathBuf, String> {
             continue;
         }
         let path_str = p.to_string_lossy().into_owned();
+        if path_str.contains("schemas") || path_str.contains(".nisaba") {
+            continue;
+        }
         let mtime = fs::metadata(p)
             .ok()
             .and_then(|m| m.modified().ok())
@@ -198,12 +265,37 @@ pub fn index_vault(vault_path: &Path) -> Result<PathBuf, String> {
             .and_then(|f| f.r#type.as_ref())
             .cloned();
 
+        let properties_json = raw_fm
+            .as_ref()
+            .and_then(extract_properties)
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+
         let blocks = split_blocks(body);
         for (i, block_content) in blocks.iter().enumerate() {
             let id = block_ids.get(i).cloned().unwrap_or_else(|| format!("{}:{}", path_str, i));
+            let props = if properties_json.is_empty() {
+                None
+            } else {
+                Some(properties_json.as_str())
+            };
             tx.execute(
-                "INSERT INTO blocks (id, file_path, block_index, type, content, properties) VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-                params![id, path_str, i as i32, block_type, block_content],
+                "INSERT INTO blocks (id, file_path, block_index, type, content, properties) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, path_str, i as i32, block_type, block_content, props],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        if block_type.is_some() && blocks.is_empty() {
+            let id = block_ids.first().cloned().unwrap_or_else(|| format!("{}:0", path_str));
+            let props = if properties_json.is_empty() {
+                None
+            } else {
+                Some(properties_json.as_str())
+            };
+            tx.execute(
+                "INSERT INTO blocks (id, file_path, block_index, type, content, properties) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, path_str, 0i32, block_type, "", props],
             )
             .map_err(|e| e.to_string())?;
         }

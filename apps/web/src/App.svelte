@@ -6,7 +6,7 @@
     EditorPane,
     Editor,
     EditorSync,
-    BlocksView,
+    BlocksViewContainer,
     LinksView,
     Placeholder,
     type IndexedBlock,
@@ -16,8 +16,12 @@
     getServerUrl,
     setServerUrl,
     saveFile,
+    createSyncDataLayer,
   } from './dataLayer';
   import { connectSync, connectMeta, connectBlocks, whenSynced } from './sync';
+  import { createLogger } from '@nisaba/logger';
+
+  const log = createLogger('App');
 
   let serverUrl = $state(getServerUrl());
   let files = $state<string[]>([]);
@@ -39,6 +43,26 @@
   let metaYdoc = $state<Y.Doc | null>(null);
   let blocksProvider = $state<ReturnType<typeof connectBlocks>['provider'] | null>(null);
   let blocksYdoc = $state<Y.Doc | null>(null);
+  let blocksColumns = $state<string[]>(['content', 'status', 'due']);
+  let blocksViewType = $state<'table' | 'kanban' | 'calendar'>('table');
+  let blocksGroupBy = $state('status');
+  let blocksDateProperty = $state('due');
+  let schemas = $state<Record<string, { properties?: Record<string, { options?: string[] }> }>>({});
+  let schemaNames = $state<string[]>(['task', 'note', 'topic', 'project', 'person']);
+
+  const dataLayer = $derived(
+    createSyncDataLayer(() => blocks, () => links, () => files)
+  );
+
+  const schemaOptionsForGroupBy = $derived.by(() => {
+    const opts: Record<string, string[]> = {};
+    for (const [, schema] of Object.entries(schemas)) {
+      for (const [prop, def] of Object.entries(schema?.properties ?? {})) {
+        if (def?.options?.length) opts[prop] = def.options;
+      }
+    }
+    return opts;
+  });
 
   $effect(() => {
     if (!serverUrl.trim()) disconnect();
@@ -67,8 +91,10 @@
       await whenSynced(blocksProv);
       selectedPath = null;
       content = '';
+      log.info('connect', { files: files.length, blocks: blocks.length });
     } catch (e) {
       error = String(e);
+      log.error('connect failed', { serverUrl, error: String(e) });
       files = [];
       blocks = [];
       links = [];
@@ -129,8 +155,10 @@
       await whenSynced(provider);
       content = ydoc.getText('content').toString();
       editorContent = content;
+      log.info('selectFile', { path });
     } catch (e) {
       error = String(e);
+      log.error('selectFile failed', { path, error: String(e) });
       content = '';
       editorContent = '';
     } finally {
@@ -193,6 +221,56 @@
     const c = editorRef?.getContent?.() ?? editorContent;
     if (c !== content && selectedPath) await saveFileHandler(c);
   }
+
+  async function handlePropertyEdit(block: IndexedBlock, key: string, value: string) {
+    try {
+      await dataLayer.updateBlockProperty(block.file_path, key, value);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function handleBlockMove(block: IndexedBlock, newValue: string) {
+    if (!blocksGroupBy) return;
+    try {
+      await dataLayer.updateBlockProperty(block.file_path, blocksGroupBy, newValue);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  const blocksFiltered = $derived(
+    blockTypeFilter ? blocks.filter((b) => b.block_type === blockTypeFilter) : blocks
+  );
+
+  function loadBlocks() {
+    // Blocks come from connectBlocks; server rebuilds after doc updates
+  }
+
+  async function loadViewConfig() {
+    const config = await dataLayer.loadViewConfig();
+    if (config?.blocks) {
+      if (config.blocks.columns) blocksColumns = config.blocks.columns;
+      if (config.blocks.viewType) blocksViewType = config.blocks.viewType;
+      if (config.blocks.groupBy) blocksGroupBy = config.blocks.groupBy;
+      if (config.blocks.dateProperty) blocksDateProperty = config.blocks.dateProperty;
+    }
+  }
+
+  async function saveViewConfig() {
+    await dataLayer.saveViewConfig({
+      blocks: {
+        columns: blocksColumns,
+        viewType: blocksViewType,
+        groupBy: blocksGroupBy,
+        dateProperty: blocksDateProperty,
+      },
+    });
+  }
+
+  $effect(() => {
+    if (serverUrl.trim()) loadViewConfig();
+  });
 </script>
 
 <AppLayout {error}>
@@ -210,10 +288,7 @@
       treeView={true}
       pathToRelative={(p) => p}
       onSelectFile={selectFile}
-      onSelectBlock={(block) => {
-        viewMode = 'notes';
-        selectFile(block.file_path);
-      }}
+      onSelectBlock={(block) => selectFile(block.file_path)}
       onRename={() => {}}
       onRenameClick={() => {}}
       onCreateNote={createNote}
@@ -229,6 +304,9 @@
       onContextMenuClose={() => (contextMenu = null)}
       {fileName}
     >
+      {#snippet header()}
+        <span></span>
+      {/snippet}
       {#snippet syncRow()}
         <div class="server-row">
           <input
@@ -258,16 +336,91 @@
         }}
         {fileName}
       />
+    {:else if viewMode === 'blocks' && selectedPath}
+      <div class="split-view">
+        <div class="split-pane blocks-pane">
+          <BlocksViewContainer
+            blocks={blocksFiltered}
+            {blockTypeFilter}
+            viewType={blocksViewType}
+            columns={blocksColumns}
+            groupBy={blocksGroupBy}
+            dateProperty={blocksDateProperty}
+            {schemaNames}
+            schemaOptions={schemaOptionsForGroupBy}
+            schema={schemas}
+            {loading}
+            onBlockClick={(block) => selectFile(block.file_path)}
+            onBlockTypeFilterChange={loadBlocks}
+            onBlockMove={handleBlockMove}
+            onPropertyEdit={handlePropertyEdit}
+            onViewTypeChange={(t) => {
+              blocksViewType = t;
+              saveViewConfig();
+            }}
+            onSaveViewConfig={saveViewConfig}
+            {fileName}
+          />
+        </div>
+        <div class="split-pane editor-pane">
+          <EditorPane
+            {editorMode}
+            {selectedPath}
+            onModeChange={(m) => (editorMode = m)}
+            onSaveBeforeModeChange={saveBeforeModeChange}
+            getEditorContent={() => editorRef?.getContent?.() ?? editorContent}
+          >
+            {#snippet children()}
+              {#if syncDoc && syncProvider}
+                <EditorSync
+                  bind:this={editorRef}
+                  ydoc={syncDoc}
+                  provider={syncProvider}
+                  initialContent={content}
+                  onSave={saveFileHandler}
+                  onContentChange={(v) => (editorContent = v)}
+                  debounceMs={2000}
+                  mode={editorMode}
+                  completionFiles={files}
+                  schema={schemas}
+                />
+              {:else}
+                <Editor
+                  bind:this={editorRef}
+                  content={content}
+                  onSave={saveFileHandler}
+                  onContentChange={(v) => (editorContent = v)}
+                  debounceMs={2000}
+                  mode={editorMode}
+                  completionFiles={files}
+                  schema={schemas}
+                />
+              {/if}
+            {/snippet}
+          </EditorPane>
+        </div>
+      </div>
     {:else if viewMode === 'blocks'}
-      <BlocksView
-        blocks={blockTypeFilter ? blocks.filter((b) => b.block_type === blockTypeFilter) : blocks}
+      <BlocksViewContainer
+        blocks={blocksFiltered}
         {blockTypeFilter}
+        viewType={blocksViewType}
+        columns={blocksColumns}
+        groupBy={blocksGroupBy}
+        dateProperty={blocksDateProperty}
+        {schemaNames}
+        schemaOptions={schemaOptionsForGroupBy}
+        schema={schemas}
         {loading}
-        onBlockClick={(block) => {
-          viewMode = 'notes';
-          selectFile(block.file_path);
+        onBlockClick={(block) => selectFile(block.file_path)}
+        onBlockTypeFilterChange={loadBlocks}
+        onBlockMove={handleBlockMove}
+        onPropertyEdit={handlePropertyEdit}
+        onViewTypeChange={(t) => {
+          blocksViewType = t;
+          saveViewConfig();
         }}
-        onBlockTypeFilterChange={() => {}}
+        onSaveViewConfig={saveViewConfig}
         {fileName}
       />
     {:else if selectedPath}
@@ -352,5 +505,23 @@
   .connect-btn:disabled {
     opacity: 0.6;
     cursor: not-allowed;
+  }
+
+  .split-view {
+    flex: 1;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .split-pane {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .split-pane.blocks-pane {
+    border-right: 1px solid #2a2a2a;
   }
 </style>

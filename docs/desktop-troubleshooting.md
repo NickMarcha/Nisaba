@@ -1,5 +1,7 @@
 # Desktop App Troubleshooting
 
+For structured logging across server, web, and desktop, see [logging.md](logging.md).
+
 ## Window never opens
 
 ### 1. Port 1420 in use
@@ -53,3 +55,7 @@ The icon is generated from `apps/desktop/src-tauri/icons/app-icon.svg`. If it ap
    - Close the app and unpin from taskbar if pinned
    - In Task Manager, end `explorer.exe`, then File → Run new task → `explorer`
    - Or run `ie4uinit.exe -show` to refresh
+
+## Sync server: "broadcast failed to sent sync message"
+
+When clients disconnect, the sync server may log `broadcast failed to sent sync message`. This comes from the yrs-axum crate when it tries to send to a closed WebSocket. It is harmless and can be ignored. Sync continues to work for connected clients.

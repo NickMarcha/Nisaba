@@ -1,6 +1,7 @@
 // Nisaba sync server — WebSocket + Yjs CRDT sync with SQLite persistence.
 
 mod indexer;
+mod logging;
 mod persistence;
 
 use tower_http::cors::CorsLayer;
@@ -21,7 +22,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::sync::{broadcast, Mutex, RwLock};
-use tracing::{error, info};
+use tracing::{debug, error, info, warn};
 use yrs::{GetString, Text};
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::{Encoder, EncoderV1};
@@ -93,12 +94,7 @@ struct AppState {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "nisaba_sync_server=info,tower_http=info".into()),
-        )
-        .init();
+    logging::init();
 
     let db_path = std::env::var("NISABA_SYNC_DB").unwrap_or_else(|_| "sync.db".to_string());
     let persistence = Arc::new(
@@ -161,16 +157,24 @@ async fn ws_handler(
     let doc_id = urlencoding::decode(&doc_id).unwrap_or(std::borrow::Cow::Borrowed(&doc_id));
     let doc_id = doc_id.to_string();
     if doc_id.is_empty() {
+        warn!(doc_id = %doc_id, "ws_handler: empty doc_id rejected");
         return ws.on_upgrade(|_| async {}).into_response();
     }
+    debug!(doc_id = %doc_id, "ws_handler: upgrading connection");
     ws.on_upgrade(move |socket| peer(socket, doc_id, state))
         .into_response()
 }
 
 async fn api_list_files(State(state): State<AppState>) -> impl IntoResponse {
     match state.persistence.list_doc_ids() {
-        Ok(ids) => Json(ids).into_response(),
-        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(ids) => {
+            debug!(count = ids.len(), "api_list_files");
+            Json(ids).into_response()
+        }
+        Err(e) => {
+            error!(error = %e, "api_list_files failed");
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
     }
 }
 
@@ -181,9 +185,18 @@ async fn api_get_file(
     let doc_id = urlencoding::decode(&doc_id).unwrap_or(std::borrow::Cow::Borrowed(&doc_id));
     let doc_id = doc_id.to_string();
     match state.materialize(&doc_id).await {
-        Ok(Some(content)) => Json(serde_json::json!({ "content": content })).into_response(),
-        Ok(None) => (axum::http::StatusCode::NOT_FOUND, "Document not found").into_response(),
-        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(Some(content)) => {
+            debug!(doc_id = %doc_id, len = content.len(), "api_get_file");
+            Json(serde_json::json!({ "content": content })).into_response()
+        }
+        Ok(None) => {
+            warn!(doc_id = %doc_id, "api_get_file: not found");
+            (axum::http::StatusCode::NOT_FOUND, "Document not found").into_response()
+        }
+        Err(e) => {
+            error!(doc_id = %doc_id, error = %e, "api_get_file failed");
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
     }
 }
 
@@ -200,18 +213,25 @@ async fn api_put_file(
         .unwrap_or("")
         .to_string();
     match state.create_or_update_doc(&doc_id, &content).await {
-        Ok(()) => axum::http::StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(()) => {
+            debug!(doc_id = %doc_id, len = content.len(), "api_put_file");
+            axum::http::StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => {
+            error!(doc_id = %doc_id, error = %e, "api_put_file failed");
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
     }
 }
 
 async fn peer(ws: WebSocket, doc_id: String, state: AppState) {
-    let room = state.get_or_create_room(&doc_id).await;
-    if let Err(e) = room {
-        error!("Failed to get room for doc {}: {}", doc_id, e);
-        return;
-    }
-    let room = room.unwrap();
+    let room = match state.get_or_create_room(&doc_id).await {
+        Ok(r) => r,
+        Err(e) => {
+            error!(doc_id = %doc_id, error = %e, "peer: failed to get room");
+            return;
+        }
+    };
 
     let (sink, stream) = ws.split();
     let mut axum_sink = AxumSink::from(sink);
@@ -228,7 +248,7 @@ async fn peer(ws: WebSocket, doc_id: String, state: AppState) {
     if let Ok(payload) = start_payload {
         if !payload.is_empty() {
             if let Err(e) = axum_sink.send(payload).await {
-                error!("Failed to send sync start for doc {}: {}", doc_id, e);
+                error!(doc_id = %doc_id, error = %e, "peer: failed to send sync start");
                 return;
             }
         }
@@ -238,8 +258,8 @@ async fn peer(ws: WebSocket, doc_id: String, state: AppState) {
     let stream = YrsDataStream::new(stream);
     let sub = room.broadcast.subscribe(sink, stream);
     match sub.completed().await {
-        Ok(_) => info!("Client disconnected from doc {}", doc_id),
-        Err(e) => error!("Client connection error for doc {}: {}", doc_id, e),
+        Ok(_) => info!(doc_id = %doc_id, "peer: client disconnected"),
+        Err(e) => error!(doc_id = %doc_id, error = %e, "peer: connection error"),
     }
 }
 
@@ -337,7 +357,12 @@ impl AppState {
         let blocks_json = index_to_json(&blocks, &links);
         self.update_system_doc(BLOCKS_DOC_ID, &blocks_json).await?;
 
-        info!("Rebuilt index: {} files, {} blocks, {} links", doc_ids.len(), blocks.len(), links.len());
+        info!(
+            files = doc_ids.len(),
+            blocks = blocks.len(),
+            links = links.len(),
+            "rebuild_meta_and_blocks"
+        );
         Ok(())
     }
 

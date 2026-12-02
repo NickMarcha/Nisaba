@@ -26,6 +26,7 @@
     debounceMs = 2000,
     mode = 'edit',
     completionFiles = [],
+    schema,
   } = $props<{
     ydoc: Y.Doc;
     provider: { awareness: unknown };
@@ -34,19 +35,11 @@
     onContentChange?: (value: string) => void;
     debounceMs?: number;
     mode?: 'raw' | 'edit' | 'split' | 'read';
-    /** File paths for wikilink autocomplete ([[...]]). Use relative paths when available. */
     completionFiles?: string[];
+    schema?: Record<string, import('@nisaba/core/dataLayer').Schema>;
   }>();
 
   let saveTimeout: ReturnType<typeof setTimeout> | null = null;
-  const ytext = ydoc.getText('content');
-
-  // Seed Y.Text with initial content if empty (e.g. from local file)
-  if (ytext.length === 0 && initialContent) {
-    ydoc.transact(() => {
-      ytext.insert(0, initialContent);
-    });
-  }
 
   function scheduleSave(value: string) {
     if (saveTimeout) clearTimeout(saveTimeout);
@@ -56,10 +49,17 @@
     }, debounceMs);
   }
 
-  let liveContent = $state(ytext.toString());
+  let liveContent = $state('');
   const livePreviewCompartment = new Compartment();
 
   onMount(() => {
+    const ytext = ydoc.getText('content');
+    if (ytext.length === 0 && initialContent) {
+      ydoc.transact(() => {
+        ytext.insert(0, initialContent);
+      });
+    }
+    liveContent = ytext.toString();
     const isRaw = mode === 'raw';
     const updateListener = EditorView.updateListener.of((update) => {
       if (update.docChanged) {
@@ -101,7 +101,7 @@
   });
 
   export function getContent(): string {
-    return ytext.toString();
+    return ydoc.getText('content').toString();
   }
 
   const renderedHtml = $derived(marked.parse(mode === 'read' ? liveContent : liveContent));

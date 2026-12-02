@@ -15,3 +15,6 @@ target/
 .vscode/
 *.swp
 *.swo
+
+# Sync server data
+apps/sync-server/sync.db

@@ -4,6 +4,49 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::json;
 
+const RESERVED_KEYS: &[&str] = &["block_ids", "type", "tags"];
+
+fn yaml_value_to_json(v: &serde_yaml::Value) -> Option<serde_json::Value> {
+    match v {
+        serde_yaml::Value::Null => Some(serde_json::Value::Null),
+        serde_yaml::Value::Bool(b) => Some(serde_json::Value::Bool(*b)),
+        serde_yaml::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(serde_json::json!(i))
+            } else if let Some(f) = n.as_f64() {
+                Some(serde_json::json!(f))
+            } else {
+                None
+            }
+        }
+        serde_yaml::Value::String(s) => Some(serde_json::json!(s)),
+        serde_yaml::Value::Sequence(seq) => {
+            let arr: Vec<serde_json::Value> = seq.iter().filter_map(yaml_value_to_json).collect();
+            Some(serde_json::Value::Array(arr))
+        }
+        serde_yaml::Value::Mapping(_) | serde_yaml::Value::Tagged(_) => None,
+    }
+}
+
+fn extract_properties(raw_fm: &serde_yaml::Value) -> Option<serde_json::Value> {
+    let map = raw_fm.as_mapping()?;
+    let mut props = serde_json::Map::new();
+    for (k, v) in map {
+        let key = k.as_str()?.to_string();
+        if RESERVED_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        if let Some(val) = yaml_value_to_json(v) {
+            props.insert(key, val);
+        }
+    }
+    if props.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(props))
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct IndexedBlock {
     pub id: String,
@@ -11,6 +54,8 @@ pub struct IndexedBlock {
     pub block_index: i32,
     pub block_type: Option<String>,
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub properties: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -27,6 +72,7 @@ struct Frontmatter {
     #[serde(default)]
     r#type: Option<String>,
     #[serde(default)]
+    #[allow(dead_code)]
     tags: Option<Vec<String>>,
 }
 
@@ -133,6 +179,9 @@ pub fn index_docs(
             .and_then(|f| f.r#type.as_ref())
             .cloned();
 
+        let properties_json = raw_fm.as_ref().and_then(extract_properties);
+        let properties_str = properties_json.as_ref().map(|j| j.to_string());
+
         let block_contents = split_blocks(body);
         for (i, block_content) in block_contents.iter().enumerate() {
             let id = block_ids
@@ -145,6 +194,7 @@ pub fn index_docs(
                 block_index: i as i32,
                 block_type: block_type.clone(),
                 content: block_content.clone(),
+                properties: properties_str.clone(),
             });
         }
 
@@ -166,13 +216,16 @@ pub fn index_to_json(blocks: &[IndexedBlock], links: &[IndexedLink]) -> String {
     let blocks_json: Vec<serde_json::Value> = blocks
         .iter()
         .map(|b| {
-            json!({
-                "id": b.id,
-                "file_path": b.file_path,
-                "block_index": b.block_index,
-                "block_type": b.block_type,
-                "content": b.content,
-            })
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".into(), json!(b.id));
+            obj.insert("file_path".into(), json!(b.file_path));
+            obj.insert("block_index".into(), json!(b.block_index));
+            obj.insert("block_type".into(), json!(b.block_type));
+            obj.insert("content".into(), json!(b.content));
+            if let Some(ref p) = b.properties {
+                obj.insert("properties".into(), serde_json::Value::String(p.clone()));
+            }
+            serde_json::Value::Object(obj)
         })
         .collect();
     let links_json: Vec<serde_json::Value> = links

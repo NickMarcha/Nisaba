@@ -98,6 +98,7 @@ export interface IndexedBlock {
   block_index: number;
   block_type: string | null;
   content: string;
+  properties?: string | null;
 }
 
 export interface IndexedLink {

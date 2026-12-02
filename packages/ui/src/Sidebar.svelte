@@ -173,6 +173,7 @@
     </div>
     <div
       class="file-list"
+      role="list"
       class:hidden={viewMode !== 'notes' && viewMode !== 'links'}
       oncontextmenu={onContextMenu}
     >
@@ -202,7 +203,8 @@
                 onRename?.(n.path!, renameValue);
               }}
             >
-              <input
+              <!-- svelte-ignore a11y_autofocus -->
+            <input
                 type="text"
                 bind:value={renameValue}
                 autofocus
@@ -261,6 +263,7 @@
             onRename?.(path, renameValue);
           }}
         >
+          <!-- svelte-ignore a11y_autofocus -->
           <input
             type="text"
             bind:value={renameValue}
@@ -288,7 +291,13 @@
       {/if}
     {/snippet}
     {#if contextMenu}
-      <div class="context-menu-backdrop" onclick={onContextMenuClose} role="button" tabindex="-1"></div>
+      <div
+        class="context-menu-backdrop"
+        role="button"
+        tabindex="-1"
+        onclick={onContextMenuClose}
+        onkeydown={(e) => e.key === 'Enter' && onContextMenuClose()}
+      ></div>
       <div
         class="context-menu"
         style="left: {contextMenu.x}px; top: {contextMenu.y}px"

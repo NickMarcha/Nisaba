@@ -4,13 +4,14 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import * as Y from 'yjs';
   import { WebsocketProvider } from 'y-websocket';
+  import { createTauriDataLayer } from './dataLayer';
   import {
     AppLayout,
     Sidebar,
     EditorPane,
     Editor,
     EditorSync,
-    BlocksView,
+    BlocksViewContainer,
     LinksView,
     Placeholder,
     type IndexedBlock,
@@ -24,6 +25,9 @@
     removeRecentVault,
   } from './vaultStorage';
   import { onMount, onDestroy } from 'svelte';
+  import { createLogger } from '@nisaba/logger';
+
+  const log = createLogger('App');
 
   let vaultPath = $state<string | null>(null);
   let files = $state<string[]>([]);
@@ -37,12 +41,20 @@
   let blocks = $state<IndexedBlock[]>([]);
   let links = $state<IndexedLink[]>([]);
   let blockTypeFilter = $state('');
+  let schemaNames = $state<string[]>(['task', 'note', 'topic', 'project', 'person']);
+  let schemas = $state<Record<string, { properties?: Record<string, { options?: string[] }> }>>({});
+  let blocksColumns = $state<string[]>(['content', 'status', 'due']);
+  let blocksViewType = $state<'table' | 'kanban' | 'calendar'>('table');
+  let blocksGroupBy = $state('status');
+  let blocksDateProperty = $state('due');
   let editorMode = $state<'raw' | 'edit' | 'split' | 'read'>('edit');
   let editorRef = $state<Editor | InstanceType<typeof EditorSync> | null>(null);
   let contextMenu = $state<{ x: number; y: number; path: string | null } | null>(null);
   let syncUrl = $state(getSyncUrl());
   let syncDoc = $state<Y.Doc | null>(null);
   let syncProvider = $state<WebsocketProvider | null>(null);
+
+  const dataLayer = $derived(vaultPath ? createTauriDataLayer(vaultPath) : null);
 
   $effect(() => {
     if (!syncUrl.trim() && (syncProvider || syncDoc)) {
@@ -79,18 +91,22 @@
     vaultMenuOpen = false;
     loading = true;
     try {
-      files = await invoke<string[]>('list_vault_files', { vaultPath: path });
       vaultPath = path;
+      const dl = createTauriDataLayer(path);
+      files = await dl.listFiles();
       setLastVault(path);
       recentVaults = getRecentVaults();
-      await invoke('index_vault', { vaultPath: path });
+      await dl.indexVault();
       await invoke('watch_vault', { vaultPath: path });
       selectedPath = null;
       content = '';
+      await loadSchemas();
+      await loadViewConfig();
       if (viewMode === 'blocks') await loadBlocks();
       if (viewMode === 'links') await loadLinks();
     } catch (e) {
       error = String(e);
+      log.error('openVaultByPath failed', { path, error: String(e) });
       removeRecentVault(path);
       recentVaults = getRecentVaults();
     } finally {
@@ -116,10 +132,11 @@
       unlistenVaultChanged?.();
       unlistenVaultChanged = null;
       const currentContent = editorRef?.getContent?.() ?? editorContent;
-      if (selectedPath && currentContent !== content) {
+      if (selectedPath && currentContent !== content && vaultPath) {
         try {
-          await invoke('write_file', { path: selectedPath, content: currentContent });
-          if (vaultPath) await invoke('index_vault', { vaultPath });
+          const dl = createTauriDataLayer(vaultPath);
+          await dl.writeFile(selectedPath, currentContent);
+          await dl.indexVault();
         } catch {
           // Best effort; app is closing
         }
@@ -138,9 +155,9 @@
   });
 
   async function refreshFiles() {
-    if (!vaultPath) return;
+    if (!vaultPath || !dataLayer) return;
     try {
-      const localFiles = await invoke<string[]>('list_vault_files', { vaultPath });
+      const localFiles = await dataLayer.listFiles();
       let merged = [...localFiles];
       if (syncUrl.trim()) {
         try {
@@ -159,7 +176,8 @@
         serverDocIds = new Set();
       }
       files = merged;
-      await invoke('index_vault', { vaultPath });
+      await dataLayer.indexVault();
+      await loadSchemas();
       if (viewMode === 'blocks') await loadBlocks();
       if (viewMode === 'links') await loadLinks();
     } catch (e) {
@@ -188,19 +206,95 @@
     }
   }
 
-  async function loadBlocks() {
-    if (!vaultPath) return;
+  async function loadSchemas() {
+    if (!dataLayer) return;
     try {
-      blocks = await invoke<IndexedBlock[]>('query_blocks', {
-        vaultPath,
-        blockType: blockTypeFilter || null,
-      });
+      const loaded = await dataLayer.loadSchemas();
+      schemas = loaded;
+      schemaNames = Object.keys(loaded).length > 0 ? Object.keys(loaded) : ['task', 'note', 'topic', 'project', 'person'];
+    } catch {
+      schemas = {};
+      schemaNames = ['task', 'note', 'topic', 'project', 'person'];
+    }
+  }
+
+  const schemaOptionsForGroupBy = $derived.by(() => {
+    const opts: Record<string, string[]> = {};
+    for (const [name, schema] of Object.entries(schemas)) {
+      for (const [prop, def] of Object.entries(schema?.properties ?? {})) {
+        if (def?.options?.length) {
+          opts[prop] = def.options;
+        }
+      }
+    }
+    return opts;
+  });
+
+  async function loadViewConfig() {
+    if (!dataLayer) return;
+    try {
+      const config = await dataLayer.loadViewConfig();
+      if (config?.blocks) {
+        if (config.blocks.columns) blocksColumns = config.blocks.columns;
+        if (config.blocks.viewType) blocksViewType = config.blocks.viewType;
+        if (config.blocks.groupBy) blocksGroupBy = config.blocks.groupBy;
+        if (config.blocks.dateProperty) blocksDateProperty = config.blocks.dateProperty;
+      }
+    } catch {
+      // use defaults
+    }
+  }
+
+  async function handlePropertyEdit(block: IndexedBlock, key: string, value: string) {
+    if (!dataLayer) return;
+    try {
+      await dataLayer.updateBlockProperty(block.file_path, key, value);
+      await dataLayer.indexVault();
+      await loadBlocks();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function handleBlockMove(block: IndexedBlock, newValue: string) {
+    if (!dataLayer || !blocksGroupBy) return;
+    try {
+      await dataLayer.updateBlockProperty(block.file_path, blocksGroupBy, newValue);
+      await dataLayer.indexVault();
+      await loadBlocks();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function saveViewConfig() {
+    if (!dataLayer) return;
+    try {
+      const config = {
+        blocks: {
+          columns: blocksColumns,
+          viewType: blocksViewType,
+          groupBy: blocksGroupBy,
+          dateProperty: blocksDateProperty,
+        },
+      };
+      await dataLayer.saveViewConfig(config);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function loadBlocks() {
+    if (!dataLayer) return;
+    try {
+      blocks = await dataLayer.queryBlocks(blockTypeFilter || undefined);
     } catch (e) {
       blocks = [];
     }
   }
 
   async function selectFile(path: string) {
+    if (!dataLayer) return;
     if (selectedPath) {
       const currentContent = editorRef?.getContent?.() ?? editorContent;
       if (currentContent !== content) {
@@ -221,13 +315,13 @@
     try {
       let newContent: string;
       try {
-        newContent = await invoke<string>('read_file', { path });
+        newContent = await dataLayer.readFile(path);
       } catch {
         // File may be server-only; fetch and create locally if sync enabled
-        if (syncUrl.trim() && vaultPath) {
+        if (syncUrl.trim() && vaultPath && dataLayer) {
           const docId = docPathFromVault(path);
           newContent = await readFileFromServer(syncUrl, docId);
-          await invoke('write_file', { path, content: newContent });
+          await dataLayer.writeFile(path, newContent);
         } else {
           throw new Error('File not found');
         }
@@ -235,6 +329,7 @@
       selectedPath = path;
       content = newContent;
       editorContent = newContent;
+      log.info('selectFile', { path: docPathFromVault(path) });
 
       if (syncUrl.trim()) {
         const ydoc = new Y.Doc();
@@ -251,10 +346,10 @@
         content = ytext.toString();
         editorContent = content;
         // Persist server content to disk so local stays in sync (e.g. after web edits)
-        if (content !== newContent) {
+        if (content !== newContent && dataLayer) {
           try {
-            await invoke('write_file', { path, content });
-            if (vaultPath) await invoke('index_vault', { vaultPath });
+            await dataLayer.writeFile(path, content);
+            await dataLayer.indexVault();
           } catch {
             // Best effort; user can save manually
           }
@@ -264,6 +359,7 @@
       }
     } catch (e) {
       error = String(e);
+      log.error('selectFile failed', { path, error: String(e) });
       selectedPath = path;
       content = '';
       editorContent = '';
@@ -273,13 +369,13 @@
   }
 
   async function saveFile(value: string) {
-    if (!selectedPath) return;
+    if (!selectedPath || !dataLayer) return;
     content = value;
     editorContent = value;
     try {
-      await invoke('write_file', { path: selectedPath, content: value });
+      await dataLayer.writeFile(selectedPath, value);
       error = null;
-      if (vaultPath) await invoke('index_vault', { vaultPath });
+      await dataLayer.indexVault();
       if (viewMode === 'blocks') await loadBlocks();
       if (viewMode === 'links') await loadLinks();
     } catch (e) {
@@ -288,13 +384,9 @@
   }
 
   async function loadLinks() {
-    if (!vaultPath) return;
+    if (!dataLayer) return;
     try {
-      links = await invoke<IndexedLink[]>('query_links', {
-        vaultPath,
-        sourceFile: null,
-        target: null,
-      });
+      links = await dataLayer.queryLinks(null, null);
     } catch (e) {
       links = [];
     }
@@ -336,7 +428,7 @@
   }
 
   async function createNote() {
-    if (!vaultPath) return;
+    if (!vaultPath || !dataLayer) return;
     const base = vaultPath.replace(/\\/g, '/').replace(/\/$/, '');
     const exists = (name: string) =>
       files.some((f) => f.replace(/\\/g, '/').endsWith('/' + name));
@@ -348,7 +440,7 @@
     }
     const path = `${base}/${name}`;
     try {
-      await invoke('write_file', { path, content: '# Untitled\n\n' });
+      await dataLayer.writeFile(path, '# Untitled\n\n');
       await loadFiles();
       await selectFile(path);
     } catch (e) {
@@ -379,8 +471,7 @@
       isFileSynced={(path) => serverDocIds.has(docPathFromVault(path))}
       syncIndicatorEnabled={!!syncUrl.trim()}
       onSelectFile={selectFile}
-      onSelectBlock={async (block) => {
-        viewMode = 'notes';
+        onSelectBlock={async (block) => {
         await selectFile(block.file_path);
       }}
       onRename={doRename}
@@ -475,16 +566,95 @@
         }}
         {fileName}
       />
+    {:else if viewMode === 'blocks' && selectedPath}
+      <div class="split-view">
+        <div class="split-pane blocks-pane">
+          <BlocksViewContainer
+            {blocks}
+            {blockTypeFilter}
+            viewType={blocksViewType}
+            columns={blocksColumns}
+            groupBy={blocksGroupBy}
+            dateProperty={blocksDateProperty}
+            {schemaNames}
+            schemaOptions={schemaOptionsForGroupBy}
+            schema={schemas}
+            {loading}
+            onBlockClick={async (block) => {
+              await selectFile(block.file_path);
+            }}
+            onBlockTypeFilterChange={loadBlocks}
+            onBlockMove={handleBlockMove}
+            onPropertyEdit={handlePropertyEdit}
+            onViewTypeChange={(t) => {
+              blocksViewType = t;
+              saveViewConfig();
+            }}
+            onSaveViewConfig={saveViewConfig}
+            {fileName}
+          />
+        </div>
+        <div class="split-pane editor-pane">
+          <EditorPane
+            {editorMode}
+            {selectedPath}
+            onModeChange={(m) => (editorMode = m)}
+            onSaveBeforeModeChange={saveBeforeModeChange}
+            getEditorContent={() => editorRef?.getContent?.() ?? editorContent}
+          >
+            {#snippet children()}
+              {#if syncUrl.trim() && syncDoc && syncProvider}
+                <EditorSync
+                  bind:this={editorRef}
+                  ydoc={syncDoc}
+                  provider={syncProvider}
+                  initialContent={content}
+                  onSave={saveFile}
+                  onContentChange={(v) => (editorContent = v)}
+                  debounceMs={2000}
+                  mode={editorMode}
+                  completionFiles={files.map((f) => docPathFromVault(f))}
+                  schema={schemas}
+                />
+              {:else}
+                <Editor
+                  bind:this={editorRef}
+                  content={content}
+                  onSave={saveFile}
+                  onContentChange={(v) => (editorContent = v)}
+                  debounceMs={2000}
+                  mode={editorMode}
+                  completionFiles={files.map((f) => docPathFromVault(f))}
+                  schema={schemas}
+                />
+              {/if}
+            {/snippet}
+          </EditorPane>
+        </div>
+      </div>
     {:else if viewMode === 'blocks'}
-      <BlocksView
+      <BlocksViewContainer
         {blocks}
         {blockTypeFilter}
+        viewType={blocksViewType}
+        columns={blocksColumns}
+        groupBy={blocksGroupBy}
+        dateProperty={blocksDateProperty}
+        {schemaNames}
+        schemaOptions={schemaOptionsForGroupBy}
+        schema={schemas}
         {loading}
         onBlockClick={async (block) => {
-          viewMode = 'notes';
           await selectFile(block.file_path);
         }}
         onBlockTypeFilterChange={loadBlocks}
+        onBlockMove={handleBlockMove}
+        onPropertyEdit={handlePropertyEdit}
+        onViewTypeChange={(t) => {
+          blocksViewType = t;
+          saveViewConfig();
+        }}
+        onSaveViewConfig={saveViewConfig}
         {fileName}
       />
     {:else if selectedPath}
@@ -507,6 +677,7 @@
               debounceMs={2000}
               mode={editorMode}
               completionFiles={files.map((f) => docPathFromVault(f))}
+              schema={schemas}
             />
           {:else}
             <Editor
@@ -517,6 +688,7 @@
               debounceMs={2000}
               mode={editorMode}
               completionFiles={files.map((f) => docPathFromVault(f))}
+              schema={schemas}
             />
           {/if}
         {/snippet}
@@ -632,5 +804,23 @@
 
   .sync-input::placeholder {
     color: #52525b;
+  }
+
+  .split-view {
+    flex: 1;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .split-pane {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .split-pane.blocks-pane {
+    border-right: 1px solid #2a2a2a;
   }
 </style>

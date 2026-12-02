@@ -5,26 +5,56 @@
   import { markdown } from '@codemirror/lang-markdown';
   import { oneDark } from '@codemirror/theme-one-dark';
   import { marked } from 'marked';
+  import matter from 'gray-matter';
   import { livePreview } from './editor/livePreview';
   import { wikilinkAutocomplete } from './editor/wikilinkAutocomplete';
+  import FrontmatterForm from './FrontmatterForm.svelte';
+  import type { Schema } from '@nisaba/core/dataLayer';
 
   let editorContainer: HTMLDivElement;
   let view: EditorView | null = null;
 
-  let { content = '', onSave = () => {}, onContentChange = () => {}, debounceMs = 2000, mode = 'edit', completionFiles = [] } = $props<{
+  let {
+    content = '',
+    onSave = () => {},
+    onContentChange = () => {},
+    debounceMs = 2000,
+    mode = 'edit',
+    completionFiles = [],
+    schema,
+  } = $props<{
     content?: string;
     onSave?: (value: string) => void;
     onContentChange?: (value: string) => void;
     debounceMs?: number;
     mode?: 'raw' | 'edit' | 'split' | 'read';
-    /** File paths for wikilink autocomplete ([[...]]). Use relative paths when available. */
     completionFiles?: string[];
+    schema?: Record<string, Schema>;
   }>();
 
   let saveTimeout: ReturnType<typeof setTimeout> | null = null;
-  let liveContent = $state(content);
+  let liveContent = $state('');
   let livePreviewCompartment = new Compartment();
   let isSyncingFromParent = false;
+  let frontmatterData = $state<Record<string, unknown>>({});
+  let bodyContent = $state('');
+
+  const useStructuredFrontmatter = $derived(
+    mode !== 'raw' && schema && Object.keys(schema).length > 0
+  );
+
+  const parsed = $derived.by(() => {
+    if (!useStructuredFrontmatter) return null;
+    return matter(content);
+  });
+
+  const blockType = $derived(
+    (frontmatterData['type'] ?? parsed?.data?.type) as string | undefined
+  );
+
+  function mergeContent(fm: Record<string, unknown>, body: string): string {
+    return matter.stringify(body, fm, { lineWidth: -1 });
+  }
 
   function scheduleSave(value: string) {
     if (saveTimeout) clearTimeout(saveTimeout);
@@ -35,26 +65,60 @@
   }
 
   $effect(() => {
+    if (useStructuredFrontmatter && parsed) {
+      frontmatterData = { ...parsed.data };
+      bodyContent = parsed.content;
+      liveContent = content;
+    } else {
+      liveContent = content;
+    }
+  });
+
+  $effect(() => {
     if (!(mode === 'raw' || mode === 'edit' || mode === 'split') || !view) return;
+    const targetBody = useStructuredFrontmatter ? bodyContent : content;
     const current = view.state.doc.toString();
-    if (content === current) return;
+    if (targetBody === current) return;
     isSyncingFromParent = true;
     view.dispatch({
-      changes: { from: 0, to: view.state.doc.length, insert: content },
+      changes: { from: 0, to: view.state.doc.length, insert: targetBody },
     });
-    liveContent = content;
-    onContentChange(content);
+    if (useStructuredFrontmatter) {
+      liveContent = mergeContent(frontmatterData, targetBody);
+    } else {
+      liveContent = targetBody;
+    }
+    onContentChange(useStructuredFrontmatter ? mergeContent(frontmatterData, targetBody) : targetBody);
     isSyncingFromParent = false;
   });
 
+  function handleFrontmatterChange(fm: Record<string, unknown>) {
+    frontmatterData = fm;
+    const body = view?.state.doc.toString() ?? bodyContent;
+    const full = mergeContent(fm, body);
+    liveContent = full;
+    onContentChange(full);
+    if (!isSyncingFromParent) scheduleSave(full);
+  }
+
   onMount(() => {
     const isRaw = mode === 'raw';
+    const useStruct = mode !== 'raw' && schema && Object.keys(schema).length > 0;
+    const initialDoc = useStruct ? matter(content).content : content;
     const updateListener = EditorView.updateListener.of((update) => {
       if (update.docChanged) {
-        const value = update.state.doc.toString();
-        liveContent = value;
-        onContentChange(value);
-        if (!isSyncingFromParent) scheduleSave(value);
+        const bodyVal = update.state.doc.toString();
+        if (useStruct) {
+          bodyContent = bodyVal;
+          const full = mergeContent(frontmatterData, bodyVal);
+          liveContent = full;
+          onContentChange(full);
+          if (!isSyncingFromParent) scheduleSave(full);
+        } else {
+          liveContent = bodyVal;
+          onContentChange(bodyVal);
+          if (!isSyncingFromParent) scheduleSave(bodyVal);
+        }
       }
     });
     const wikilinkExt = completionFiles.length ? wikilinkAutocomplete(completionFiles) : [];
@@ -70,13 +134,14 @@
         ];
     view = new EditorView({
       state: EditorState.create({
-        doc: content,
+        doc: initialDoc,
         extensions,
       }),
       parent: editorContainer,
     });
-    liveContent = content;
-    onContentChange(content);
+    bodyContent = initialDoc;
+    liveContent = useStruct ? mergeContent(matter(content).data as Record<string, unknown>, initialDoc) : initialDoc;
+    onContentChange(liveContent);
   });
 
   onDestroy(() => {
@@ -86,13 +151,30 @@
   });
 
   export function getContent(): string {
+    if (useStructuredFrontmatter) {
+      const body = view?.state.doc.toString() ?? bodyContent;
+      return mergeContent(frontmatterData, body);
+    }
     return view?.state.doc.toString() ?? '';
   }
 
-  const renderedHtml = $derived(marked.parse(mode === 'read' ? content : liveContent));
+  const previewSource = $derived(useStructuredFrontmatter ? (view ? view.state.doc.toString() : bodyContent) : (mode === 'read' ? content : liveContent));
+  const renderedHtml = $derived(marked.parse(previewSource));
 </script>
 
 <div class="editor-wrapper" data-mode={mode}>
+  {#if useStructuredFrontmatter && (mode === 'edit' || mode === 'split' || mode === 'read')}
+    <div class="frontmatter-section">
+      <FrontmatterForm
+        frontmatter={frontmatterData}
+        {schema}
+        blockType={blockType ?? null}
+        schemaNames={schema ? Object.keys(schema) : []}
+        {completionFiles}
+        onChange={handleFrontmatterChange}
+      />
+    </div>
+  {/if}
   <div
     class="split"
     class:raw-only={mode === 'raw'}
@@ -149,6 +231,10 @@
 
   .split.read-only .preview-pane {
     flex: 1;
+  }
+
+  .frontmatter-section {
+    flex-shrink: 0;
   }
 
   .editor-pane {
