@@ -19,7 +19,7 @@ Nisaba aims to combine both: Markdown portability, local-first editing, realtime
 
 ## Status
 
-Planning a rebuild (December 2026). The code in `apps/` and `packages/` is the March 2026 prototype described below. Its sync layer and data model are being replaced; see [Architecture](docs/architecture.md) and [Roadmap](docs/roadmap.md). The prototype renders notes without sanitising them, so don't run it against notes you don't trust.
+Planning a rebuild (December 2026). The code in `apps/` and `packages/` is the March 2026 prototype described below. Its sync layer and data model are being replaced; see [Architecture](docs/architecture.md) and [Roadmap](docs/roadmap.md). The prototype's sync is unreliable (see the architecture doc), so keep backups of anything you put in it.
 
 ## Prototype features
 

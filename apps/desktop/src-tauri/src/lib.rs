@@ -1,6 +1,7 @@
 mod commands;
 mod indexer;
 mod schema;
+mod vault_guard;
 mod watcher;
 
 use std::sync::{Arc, Mutex};
@@ -46,6 +47,7 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .manage(vault_guard::VaultRoot::default())
         .manage(VaultWatcherState {
             stop_tx: Arc::new(Mutex::new(None)),
         })

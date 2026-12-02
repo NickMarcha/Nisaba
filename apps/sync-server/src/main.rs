@@ -7,6 +7,7 @@ mod persistence;
 
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeaderLayer;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -159,7 +160,21 @@ async fn main() {
     if let Ok(dir) = std::env::var("NISABA_WEB_DIR") {
         info!("Serving web client from {}", dir);
         let index = std::path::Path::new(&dir).join("index.html");
-        app = app.fallback_service(ServeDir::new(&dir).fallback(ServeFile::new(index)));
+        // Second line of defence behind the sanitiser: no inline or third-party scripts,
+        // and no frames. connect-src stays open because the server address is user-chosen.
+        let csp = SetResponseHeaderLayer::overriding(
+            axum::http::header::CONTENT_SECURITY_POLICY,
+            axum::http::HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+                 img-src 'self' data: blob: https: http:; font-src 'self' data:; \
+                 connect-src 'self' ws: wss: http: https:; frame-src 'none'; object-src 'none'; \
+                 base-uri 'self'; form-action 'none'; frame-ancestors 'none'",
+            ),
+        );
+        let static_files = tower::ServiceBuilder::new()
+            .layer(csp)
+            .service(ServeDir::new(&dir).fallback(ServeFile::new(index)));
+        app = app.fallback_service(static_files);
     }
 
     let app = app

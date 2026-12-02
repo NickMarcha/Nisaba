@@ -307,4 +307,4 @@ Known problems in the prototype:
 - **Path as identity.** A rename creates a new document.
 - **No saved client state.** Offline edits are discarded on the next open.
 - **Positional `block_ids`.** They were never written, and every non-empty line became a block.
-- **Unsafe preview.** Notes render without sanitising and the Tauri file commands accept any path, so a synced note can read and write files on a collaborator's machine. Do not run it against untrusted notes.
+- **Unsafe preview (fixed in v0.1.2).** Notes rendered without sanitising and the Tauri file commands accepted any path, so a synced note could read and write files on a collaborator's machine. The preview now goes through DOMPurify, both clients have a content security policy, and file commands only accept paths inside the vault picked in the folder dialog.

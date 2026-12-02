@@ -581,6 +581,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-appender",

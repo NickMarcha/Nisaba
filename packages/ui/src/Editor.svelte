@@ -4,7 +4,7 @@
   import { EditorState, Compartment } from '@codemirror/state';
   import { markdown } from '@codemirror/lang-markdown';
   import { oneDark } from '@codemirror/theme-one-dark';
-  import { marked } from 'marked';
+  import { renderMarkdown } from './renderMarkdown';
   import matter from 'gray-matter';
   import { livePreview } from './editor/livePreview';
   import { wikilinkAutocomplete } from './editor/wikilinkAutocomplete';
@@ -159,7 +159,7 @@
   }
 
   const previewSource = $derived(useStructuredFrontmatter ? (view ? view.state.doc.toString() : bodyContent) : (mode === 'read' ? content : liveContent));
-  const renderedHtml = $derived(marked.parse(previewSource));
+  const renderedHtml = $derived(renderMarkdown(previewSource));
 </script>
 
 <div class="editor-wrapper" data-mode={mode}>

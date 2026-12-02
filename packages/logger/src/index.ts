@@ -32,9 +32,9 @@ export function setLogWriter(fn: (line: string) => void): void {
   writeToFile = fn;
 }
 
-/** Check if we're in Tauri (has __TAURI__). */
+/** Check if we're in Tauri. __TAURI__ only exists with withGlobalTauri, which is off. */
 export function isTauri(): boolean {
-  return typeof (window as { __TAURI__?: unknown }).__TAURI__ !== 'undefined';
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
 function shouldLog(level: LogLevel): boolean {

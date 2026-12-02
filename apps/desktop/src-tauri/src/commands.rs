@@ -44,12 +44,22 @@ pub fn log_from_frontend(app: AppHandle, line: String) -> Result<(), String> {
 }
 
 #[command]
-pub fn open_vault() -> Option<String> {
-    rfd::FileDialog::new().pick_folder().map(|p| p.to_string_lossy().into_owned())
+pub fn open_vault(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
+) -> Result<Option<String>, String> {
+    let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+        return Ok(None);
+    };
+    vault.set(&dir)?;
+    Ok(Some(dir.to_string_lossy().into_owned()))
 }
 
 #[command]
-pub fn list_vault_files(vault_path: String) -> Result<Vec<String>, String> {
+pub fn list_vault_files(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
+    vault_path: String,
+) -> Result<Vec<String>, String> {
+    crate::vault_guard::check(&vault, &vault_path)?;
     let path = Path::new(&vault_path);
     if !path.is_dir() {
         return Err("Path is not a directory".into());
@@ -72,7 +82,11 @@ pub fn list_vault_files(vault_path: String) -> Result<Vec<String>, String> {
 }
 
 #[command]
-pub fn read_file(path: String) -> Result<String, String> {
+pub fn read_file(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
+    path: String,
+) -> Result<String, String> {
+    crate::vault_guard::check(&vault, &path)?;
     let p = Path::new(&path);
     if !p.is_file() {
         return Err("Path is not a file".into());
@@ -81,7 +95,12 @@ pub fn read_file(path: String) -> Result<String, String> {
 }
 
 #[command]
-pub fn write_file(path: String, content: String) -> Result<(), String> {
+pub fn write_file(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    crate::vault_guard::check(&vault, &path)?;
     let p = Path::new(&path);
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -90,7 +109,13 @@ pub fn write_file(path: String, content: String) -> Result<(), String> {
 }
 
 #[command]
-pub fn rename_file(old_path: String, new_path: String) -> Result<(), String> {
+pub fn rename_file(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
+    old_path: String,
+    new_path: String,
+) -> Result<(), String> {
+    crate::vault_guard::check(&vault, &old_path)?;
+    crate::vault_guard::check(&vault, &new_path)?;
     let old_p = Path::new(&old_path);
     let new_p = Path::new(&new_path);
     if !old_p.is_file() {
@@ -106,28 +131,46 @@ pub fn rename_file(old_path: String, new_path: String) -> Result<(), String> {
 }
 
 #[command]
-pub fn index_vault(vault_path: String) -> Result<(), String> {
-    indexer::index_vault(Path::new(&vault_path))
-        .map(|_| ())
+pub fn index_vault(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
+    vault_path: String,
+) -> Result<(), String> {
+    crate::vault_guard::check(&vault, &vault_path)?;
+    indexer::index_vault(Path::new(&vault_path)).map(|_| ())
 }
 
 #[command]
-pub fn load_schemas(vault_path: String) -> Result<std::collections::HashMap<String, schema::Schema>, String> {
+pub fn load_schemas(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
+    vault_path: String,
+) -> Result<std::collections::HashMap<String, schema::Schema>, String> {
+    crate::vault_guard::check(&vault, &vault_path)?;
     Ok(schema::load_schemas(Path::new(&vault_path)))
 }
 
 #[command]
-pub fn load_view_config(vault_path: String) -> Result<Option<String>, String> {
+pub fn load_view_config(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
+    vault_path: String,
+) -> Result<Option<String>, String> {
+    crate::vault_guard::check(&vault, &vault_path)?;
     let path = Path::new(&vault_path).join(".nisaba").join("views.json");
     if path.exists() {
-        fs::read_to_string(&path).map(Some).map_err(|e| e.to_string())
+        fs::read_to_string(&path)
+            .map(Some)
+            .map_err(|e| e.to_string())
     } else {
         Ok(None)
     }
 }
 
 #[command]
-pub fn save_view_config(vault_path: String, config_json: String) -> Result<(), String> {
+pub fn save_view_config(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
+    vault_path: String,
+    config_json: String,
+) -> Result<(), String> {
+    crate::vault_guard::check(&vault, &vault_path)?;
     let nisaba_dir = Path::new(&vault_path).join(".nisaba");
     fs::create_dir_all(&nisaba_dir).map_err(|e| e.to_string())?;
     let path = nisaba_dir.join("views.json");
@@ -136,10 +179,12 @@ pub fn save_view_config(vault_path: String, config_json: String) -> Result<(), S
 
 #[command]
 pub fn update_block_property(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
     file_path: String,
     key: String,
     value: String,
 ) -> Result<(), String> {
+    crate::vault_guard::check(&vault, &file_path)?;
     let content = fs::read_to_string(&file_path).map_err(|e| e.to_string())?;
     let (fm_str, body) = if content.trim_start().starts_with("---") {
         let rest = &content[content.find("---").unwrap() + 3..];
@@ -166,10 +211,7 @@ pub fn update_block_property(
         serde_yaml::Value::String(value)
     };
 
-    map.insert(
-        serde_yaml::Value::String(key.clone()),
-        value_yaml,
-    );
+    map.insert(serde_yaml::Value::String(key.clone()), value_yaml);
 
     let new_fm = serde_yaml::to_string(&fm).map_err(|e| e.to_string())?;
     let full_content = format!("---\n{}---\n{}", new_fm.trim(), body);
@@ -177,7 +219,12 @@ pub fn update_block_property(
 }
 
 #[command]
-pub fn query_blocks(vault_path: String, block_type: Option<String>) -> Result<Vec<IndexedBlock>, String> {
+pub fn query_blocks(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
+    vault_path: String,
+    block_type: Option<String>,
+) -> Result<Vec<IndexedBlock>, String> {
+    crate::vault_guard::check(&vault, &vault_path)?;
     let db_path = Path::new(&vault_path).join("index.db");
     if !db_path.exists() {
         return Ok(Vec::new());
@@ -222,19 +269,23 @@ pub fn query_blocks(vault_path: String, block_type: Option<String>) -> Result<Ve
 
 #[command]
 pub fn watch_vault(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
     app: tauri::AppHandle,
     vault_path: String,
     state: tauri::State<'_, crate::VaultWatcherState>,
 ) -> Result<(), String> {
+    crate::vault_guard::check(&vault, &vault_path)?;
     watcher::watch_vault(app, Path::new(&vault_path), state.stop_tx.clone())
 }
 
 #[command]
 pub fn query_links(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
     vault_path: String,
     source_file: Option<String>,
     target: Option<String>,
 ) -> Result<Vec<IndexedLink>, String> {
+    crate::vault_guard::check(&vault, &vault_path)?;
     let db_path = Path::new(&vault_path).join("index.db");
     if !db_path.exists() {
         return Ok(Vec::new());
@@ -361,7 +412,11 @@ pub fn query_links(
 }
 
 #[command]
-pub fn query_files(vault_path: String) -> Result<Vec<String>, String> {
+pub fn query_files(
+    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
+    vault_path: String,
+) -> Result<Vec<String>, String> {
+    crate::vault_guard::check(&vault, &vault_path)?;
     let db_path = Path::new(&vault_path).join("index.db");
     if !db_path.exists() {
         return Ok(Vec::new());

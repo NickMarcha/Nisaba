@@ -8,7 +8,7 @@
   import { EditorState, Compartment } from '@codemirror/state';
   import { markdown } from '@codemirror/lang-markdown';
   import { oneDark } from '@codemirror/theme-one-dark';
-  import { marked } from 'marked';
+  import { renderMarkdown } from './renderMarkdown';
   import { livePreview } from './editor/livePreview';
   import { wikilinkAutocomplete } from './editor/wikilinkAutocomplete';
   import { yCollab } from 'y-codemirror.next';
@@ -104,7 +104,7 @@
     return ydoc.getText('content').toString();
   }
 
-  const renderedHtml = $derived(marked.parse(mode === 'read' ? liveContent : liveContent));
+  const renderedHtml = $derived(renderMarkdown(liveContent));
 </script>
 
 <div class="editor-wrapper" data-mode={mode}>

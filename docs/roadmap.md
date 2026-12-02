@@ -14,7 +14,7 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
 
 - Repeat the Linux webview benchmark on Ubuntu 24.04 with Intel graphics. This settles Tauri or Electron.
 - Send the two `loro-codemirror` fixes upstream.
-- Fix the prototype's unsafe preview, or stop running it, if it is used against anyone else's notes.
+- ~~Fix the prototype's unsafe preview.~~ Done in v0.1.2: DOMPurify, a content security policy, and file commands limited to the open vault.
 
 ## Phase 1: core and sync
 
