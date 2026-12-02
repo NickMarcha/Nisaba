@@ -222,12 +222,22 @@ mod tests {
             ".git/d.md",
             "sub/.e.md",
             "f.txt",
+            ".nisaba/schemas/topic.md",
+            ".nisaba/views.json",
+            ".nisaba/.cache/g.md",
         ] {
             let p = abs(root, f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, "x").unwrap();
         }
-        assert_eq!(walk(root), vec!["a.md".to_string(), "sub/b.md".to_string()]);
+        assert_eq!(
+            walk(root),
+            vec![
+                ".nisaba/schemas/topic.md".to_string(),
+                "a.md".to_string(),
+                "sub/b.md".to_string()
+            ]
+        );
         assert_eq!(walk_under(root, "sub"), vec!["sub/b.md".to_string()]);
     }
 

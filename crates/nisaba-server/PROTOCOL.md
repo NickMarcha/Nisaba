@@ -1,6 +1,6 @@
 # Sync protocol, version 1
 
-Clients talk to the server over one WebSocket at `/sync`. This is the protocol the browser, the desktop app and the tests use. The code is in `src/protocol.rs`, and `tests/interop.mjs` is a working JavaScript client in about 100 lines.
+Clients talk to the server over one WebSocket at `/sync`. This is the protocol the browser, the desktop app, the tests and a server syncing with an upstream server use. The code is in `src/protocol.rs`, and `tests/interop.mjs` is a working JavaScript client in about 100 lines.
 
 ## Auth
 
@@ -64,7 +64,7 @@ S -> C  eph     {id}                blob: relayed presence
 S -> C  error   {code, msg, id?, ref?}
 ```
 
-`ref` is any number the client picks; the server echoes it in the `ack` or `error` for that update.
+`ref` is any number the client picks; the server echoes it in the `ack` or `error` for that update. A server syncing with an upstream sends its own local seq as `ref`, so the `ack` tells it how far that doc is stored upstream.
 
 The server imports the update into its copy of the doc, writes it to SQLite, and only then sends the `ack` and the broadcast. An acked update is on disk. `ack.seq` is null when the update added nothing new, for example a resend. Updates are not echoed back to their sender; server changes (manifest rules, conflict copies) go to everyone.
 
@@ -77,6 +77,8 @@ Manifest updates use `update` with id `_manifest`. The manifest's root map `file
 - **Edits beat deletes.** If a deleted file's doc has changes that `deletedAtVersion` does not include, the server sets `deleted: false` and `restoredAfterDelete: {at, reason, deletedAtVersion}`. This works in both orders: the edit arriving after the delete, or the delete arriving after the edit.
 - **Path collisions.** No two live files share a path, compared without case. The file that already had the path keeps it. The other is renamed to `name (2).md` (or `(3)`, ...), the new name is stored as its `path`, and `collision: {wanted, at}` records what happened. A stored name does not shift when the first file is later deleted.
 - **Duplicate creations.** If an update brings a second, independent creation of a doc that already exists (two root changes, as when one file with an id is adopted on two devices with different content), the server keeps the first. It stores the second as a new doc with a new id and `props.id` set to that id, and adds a manifest entry `path: "<name> (conflict).md"` with `conflictOf: {of, at, reason}`. The sender gets `copy: <new id>` in its `ack` or `pushed` entry. Later updates from a device that only knows its own version follow the copy. A device whose replica already merged both versions (it received the original in the handshake) gets the error `conflict_copy` for further edits. It should move its local changes to the copy, drop its replica of the original, and fetch it again by listing it as dirty with an empty version vector.
+
+The server can also send `error {code: conflict_copy, id}` with no `ref`, outside any reply. It means the server replaced its own copy of `id`, which a server with an upstream does when the upstream kept another device's creation of the doc. The client should drop its replica of `id` and fetch it again the same way. Updates it still sends on its old version go to the conflict copy.
 
 ## Errors and close codes
 

@@ -46,6 +46,12 @@ impl Bridge {
 
     /// Make the file for `id` match its doc and its manifest entry.
     pub fn write_doc(&mut self, id: &str) {
+        if self.paused.contains_key(id) {
+            if self.entries.get(id).is_some_and(|e| !e.deleted) {
+                return; // held back by the delete guard: do not write it back yet
+            }
+            self.unpause(id); // deleted elsewhere too: nothing left to hold
+        }
         // Edits on disk that the bridge has not read yet are merged first.
         if let Some(cur) = self.files.get(id).map(|f| f.path.clone()) {
             if self.unimported(id, &cur) {
@@ -83,13 +89,21 @@ impl Bridge {
         let content = docmodel::project(&doc);
         let hash = disk::hash(&content);
         let from = self.files.get(id).map(|f| f.path.clone());
-        want = self.free_target(id, &want, from.as_deref());
+        let Some(target) = self.free_target(id, &want, from.as_deref()) else {
+            // Another doc's file is there and the manifest has both at this
+            // path: a collision the workspace (or its upstream) settles.
+            // Write once one of them has moved.
+            self.deferred.insert(id.to_string());
+            return self.retry_later(id);
+        };
+        want = target;
         if let Some(from) = from.filter(|f| *f != want) {
             if disk::actual_name(self.root(), &from).is_some() {
                 if let Err(e) = disk::rename(self.root(), &from, &want) {
                     tracing::warn!(id, from, to = want, error = %e, "vault: move failed");
                     return self.retry_later(id);
                 }
+                self.wake_deferred();
             }
             if let Some(mut f) = self.files.get(id).cloned() {
                 f.path = want.clone();
@@ -121,12 +135,36 @@ impl Bridge {
         );
     }
 
+    /// Writes that waited for a path to be freed: try them now.
+    fn wake_deferred(&mut self) {
+        let now = Instant::now();
+        for id in std::mem::take(&mut self.deferred) {
+            self.retry_writes.remove(&id);
+            self.writes.insert(id, now);
+        }
+    }
+
     /// `want`, or a free name next to it when another file is already there.
-    /// The new name goes into the manifest, as the workspace does for
-    /// collisions between docs.
-    fn free_target(&mut self, id: &str, want: &str, from: Option<&str>) -> String {
+    /// The new name goes into the manifest. None when the file there belongs
+    /// to another doc: the write waits until that file has moved.
+    fn free_target(&mut self, id: &str, want: &str, from: Option<&str>) -> Option<String> {
         if !self.taken_by_other(id, want, from) {
-            return want.to_string();
+            return Some(want.to_string());
+        }
+        // The file belongs to another doc of the workspace. Either the
+        // manifest still puts that doc here too (a collision the workspace
+        // or its upstream settles), or it is about to move or go to the
+        // trash: in both cases wait for it instead of renaming this one.
+        if let Some(holder) = self
+            .owners
+            .get(&key(want))
+            .filter(|o| *o != id && self.entries.contains_key(*o))
+            .cloned()
+        {
+            if !self.paused.contains_key(&holder) {
+                self.writes.entry(holder).or_insert_with(Instant::now);
+            }
+            return None;
         }
         let mut taken: BTreeSet<String> = self
             .entries
@@ -146,7 +184,7 @@ impl Bridge {
             manifest::set_path(m, id, &name);
             manifest::note_renamed(m, id, "collision", want);
         });
-        name
+        Some(name)
     }
 
     /// Whether a file other than `id`'s own is at `rel`.
@@ -188,5 +226,6 @@ impl Bridge {
             tracing::info!(id, path = f.path, "vault: moved to trash");
         }
         self.forget_disk(id);
+        self.wake_deferred();
     }
 }

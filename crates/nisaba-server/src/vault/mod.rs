@@ -16,6 +16,7 @@
 
 mod bridge;
 pub mod disk;
+pub mod guard;
 mod import;
 mod merge;
 pub mod paths;
@@ -53,6 +54,8 @@ pub struct Options {
     /// Wait this long after a file disappears before deleting its doc, for
     /// renames that arrive as a remove and a create.
     pub delete_grace: Duration,
+    /// When disk deletes count as a mass delete and are held back.
+    pub delete_guard: guard::Limits,
 }
 
 /// Counters for tests and logs.
@@ -82,6 +85,52 @@ impl Stats {
 /// Files the bridge could not import: path -> why.
 pub type Status = Arc<Mutex<BTreeMap<String, String>>>;
 
+/// Deletes held back by the mass-delete guard, as the status route shows them.
+#[derive(Default, Debug)]
+pub struct PausedView {
+    /// When the first of them was held back.
+    pub since: Option<String>,
+    /// id -> path
+    pub files: BTreeMap<String, String>,
+}
+
+impl PausedView {
+    pub fn add(&mut self, id: &str, path: &str, now: String) {
+        if self.files.is_empty() {
+            self.since = Some(now);
+        }
+        self.files.insert(id.to_string(), path.to_string());
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.files.remove(id);
+        if self.files.is_empty() {
+            self.since = None;
+        }
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        let mut paths: Vec<&String> = self.files.values().collect();
+        paths.sort();
+        serde_json::json!({
+            "count": self.files.len(),
+            "since": self.since,
+            "files": paths,
+        })
+    }
+}
+
+pub type Paused = Arc<Mutex<PausedView>>;
+
+/// What to do with deletes the guard held back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DeleteAction {
+    /// Apply them: the files were meant to go.
+    Confirm,
+    /// Write the files back from their docs.
+    Restore,
+}
+
 enum Ev {
     Frame(Bytes),
     Closed,
@@ -89,6 +138,7 @@ enum Ev {
     /// The watcher lost events: look at everything.
     Rescan,
     Flush(mpsc::Sender<()>),
+    Deletes(DeleteAction, mpsc::Sender<usize>),
     Stop,
 }
 
@@ -96,6 +146,7 @@ pub struct Handle {
     pub root: PathBuf,
     pub stats: Arc<Stats>,
     pub status: Status,
+    pub paused: Paused,
     tx: mpsc::Sender<Ev>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -119,11 +170,21 @@ impl Handle {
         }
     }
 
-    /// `{vault, errors: {path: message}}` for `GET /api/vault/status`.
+    /// Confirm or restore the deletes the guard held back. Returns how many
+    /// files that was, once it is done. Blocks.
+    pub fn resolve_deletes(&self, action: DeleteAction) -> Option<usize> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(Ev::Deletes(action, tx)).ok()?;
+        rx.recv().ok()
+    }
+
+    /// `{vault, errors: {path: message}, paused_deletes: {count, since, files}}`
+    /// for `GET /api/vault/status`.
     pub fn status_json(&self) -> serde_json::Value {
         serde_json::json!({
             "vault": self.root.display().to_string(),
             "errors": *self.status.lock().unwrap(),
+            "paused_deletes": self.paused.lock().unwrap().json(),
         })
     }
 }
@@ -180,12 +241,14 @@ pub fn start(mut opts: Options, ws: Arc<workspace::Handle>) -> Result<Handle, St
 
     let stats = Arc::new(Stats::default());
     let status: Status = Arc::default();
+    let paused: Paused = Arc::default();
     let mut b = Bridge::new(
         opts.clone(),
         ws,
         out,
         storage,
         status.clone(),
+        paused.clone(),
         stats.clone(),
     );
     if !b.hello(Vec::new()) {
@@ -232,6 +295,7 @@ pub fn start(mut opts: Options, ws: Arc<workspace::Handle>) -> Result<Handle, St
         root: opts.root,
         stats,
         status,
+        paused,
         tx,
         thread: Mutex::new(Some(thread)),
     })
@@ -330,6 +394,11 @@ fn run(mut b: Bridge, rx: mpsc::Receiver<Ev>, mut flushes: Vec<mpsc::Sender<()>>
                 Ev::Fs(paths) => b.mark_dirty(paths),
                 Ev::Rescan => b.mark_all_dirty(),
                 Ev::Flush(reply) => flushes.push(reply),
+                Ev::Deletes(action, reply) => {
+                    let n = b.resolve_paused(action);
+                    b.record();
+                    let _ = reply.send(n);
+                }
                 Ev::Stop => stopping = true,
                 Ev::Closed => {
                     b.record();

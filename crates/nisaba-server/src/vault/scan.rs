@@ -8,9 +8,9 @@ use loro::Frontiers;
 use nisaba_core::Parsed;
 
 use super::bridge::{file_id, Bridge, OnDisk};
-use super::disk;
 use super::merge::Ring;
 use super::paths::key;
+use super::{disk, guard};
 use crate::docmodel;
 use crate::storage::VaultFile;
 
@@ -124,8 +124,18 @@ impl Bridge {
             .difference(&seen)
             .filter_map(|id| self.files.get(id).map(|f| (id.clone(), f.clone())))
             .collect();
-        for (id, f) in gone {
-            self.delete_doc(&id, &f);
+        let verdict = guard::decide(gone.len(), 0, before.len(), false, self.opts.delete_guard);
+        if verdict == guard::Verdict::Pause {
+            tracing::warn!(
+                files = gone.len(),
+                tracked = before.len(),
+                "vault: many files went missing while the server was stopped; holding the deletes back until confirmed or restored"
+            );
+            for (id, f) in gone {
+                self.pause(&id, f);
+            }
+        } else {
+            self.delete_docs(&gone);
         }
 
         // Everything live gets checked against its file; unchanged files are

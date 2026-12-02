@@ -11,7 +11,7 @@ use nisaba_core::{Parsed, PropValue};
 
 use super::bridge::{file_id, vv_ops, Bridge, OnDisk};
 use super::paths::{self, key};
-use super::{disk, merge};
+use super::{disk, guard, merge, DeleteAction};
 use crate::manifest;
 
 impl Bridge {
@@ -257,46 +257,130 @@ impl Bridge {
     fn file_gone(&mut self, rel: &str) {
         self.clear_status(rel);
         if let Some(id) = self.owners.get(&key(rel)).cloned() {
-            self.deletes
-                .insert(id, Instant::now() + self.opts.delete_grace);
+            if !self.paused.contains_key(&id) {
+                self.deletes
+                    .insert(id, Instant::now() + self.opts.delete_grace);
+            }
         }
     }
 
+    /// Apply the deletes that are due, unless the guard holds them back.
+    /// Every file whose delete is waiting counts towards one batch, since a
+    /// folder emptied at once reaches the bridge as a burst of events.
     pub fn process_deletes(&mut self) {
         let now = Instant::now();
-        let due: Vec<String> = self
-            .deletes
-            .iter()
-            .filter(|(_, t)| **t <= now)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in due {
-            self.deletes.remove(&id);
+        if !self.deletes.values().any(|t| *t <= now) {
+            return;
+        }
+        let mut gone = Vec::new();
+        for (id, t) in self.deletes.clone() {
             let Some(f) = self.files.get(&id).cloned() else {
+                self.deletes.remove(&id);
                 continue;
             };
             if self.holds_id(&f.path, &id) {
-                continue; // it came back, or it was moved and claimed
+                if t <= now {
+                    self.deletes.remove(&id); // it came back, or it was moved and claimed
+                }
+                continue;
             }
-            self.delete_doc(&id, &f);
+            gone.push((id, f, t <= now));
         }
+        while self
+            .recent_deletes
+            .front()
+            .is_some_and(|t| t.elapsed() > guard::WINDOW)
+        {
+            self.recent_deletes.pop_front();
+        }
+        let recent = self.recent_deletes.len();
+        let verdict = guard::decide(
+            gone.len(),
+            recent,
+            self.files.len() + recent,
+            !self.paused.is_empty(),
+            self.opts.delete_guard,
+        );
+        if verdict == guard::Verdict::Pause {
+            tracing::warn!(
+                files = gone.len(),
+                tracked = self.files.len(),
+                "vault: many files disappeared at once; holding the deletes back until confirmed or restored"
+            );
+            for (id, f, _) in gone {
+                self.pause(&id, f);
+            }
+            return;
+        }
+        let due: Vec<(String, OnDisk)> = gone
+            .into_iter()
+            .filter(|(_, _, due)| *due)
+            .map(|(id, f, _)| (id, f))
+            .collect();
+        for (id, _) in &due {
+            self.deletes.remove(id);
+            self.recent_deletes.push_back(now);
+        }
+        self.delete_docs(&due);
     }
 
-    /// Record a delete made on disk. The version recorded is the one last on
-    /// disk, so edits the user never saw bring the file back.
-    pub fn delete_doc(&mut self, id: &str, f: &OnDisk) {
-        let doc = self.doc(id);
-        let seen = doc
-            .frontiers_to_vv(&f.frontiers)
-            .unwrap_or_else(|| doc.oplog_vv());
-        if self.entries.get(id).is_some_and(|e| !e.deleted) {
-            let msg = format!("delete {}", f.path);
-            self.edit_manifest(&msg, |m| {
-                manifest::set_deleted(m, id, Some(&seen));
-            });
-            tracing::info!(id, path = f.path, "vault: file deleted on disk");
+    /// Confirm or restore the deletes the guard held back.
+    pub fn resolve_paused(&mut self, action: DeleteAction) -> usize {
+        let held = std::mem::take(&mut self.paused);
+        let n = held.len();
+        {
+            let mut view = self.paused_view.lock().unwrap();
+            view.files.clear();
+            view.since = None;
         }
-        self.forget_disk(id);
-        self.writes.remove(id);
+        match action {
+            DeleteAction::Confirm => {
+                let all: Vec<(String, OnDisk)> = held.into_iter().collect();
+                self.delete_docs(&all);
+                tracing::info!(files = n, "vault: held-back deletes confirmed");
+            }
+            DeleteAction::Restore => {
+                for id in held.keys() {
+                    self.write_doc(id);
+                }
+                tracing::info!(
+                    files = n,
+                    "vault: held-back deletes undone, files written back"
+                );
+            }
+        }
+        n
+    }
+
+    /// Record deletes made on disk, as one manifest change. The version
+    /// recorded for each is the one last on disk, so edits the user never
+    /// saw bring the file back.
+    pub fn delete_docs(&mut self, gone: &[(String, OnDisk)]) {
+        let mut marks = Vec::new();
+        for (id, f) in gone {
+            if self.entries.get(id).is_some_and(|e| !e.deleted) {
+                let doc = self.doc(id);
+                let seen = doc
+                    .frontiers_to_vv(&f.frontiers)
+                    .unwrap_or_else(|| doc.oplog_vv());
+                marks.push((id.clone(), seen));
+                tracing::info!(id, path = f.path, "vault: file deleted on disk");
+            }
+        }
+        if !marks.is_empty() {
+            let msg = match gone {
+                [(_, f)] => format!("delete {}", f.path),
+                _ => format!("delete {} files", marks.len()),
+            };
+            self.edit_manifest(&msg, |m| {
+                for (id, seen) in &marks {
+                    manifest::set_deleted(m, id, Some(seen));
+                }
+            });
+        }
+        for (id, _) in gone {
+            self.forget_disk(id);
+            self.writes.remove(id);
+        }
     }
 }

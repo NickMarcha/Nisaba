@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS md_files (
     path   TEXT NOT NULL,
     seq    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS upstream_dirty (
+    doc_id TEXT PRIMARY KEY,
+    seq    INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS vault_files (
     doc_id    TEXT PRIMARY KEY,
     path      TEXT NOT NULL,
@@ -394,6 +398,67 @@ impl Storage {
 
     pub fn clear_vault_files(&self) -> Result<()> {
         self.conn.execute("DELETE FROM vault_files", [])?;
+        Ok(())
+    }
+}
+
+impl Storage {
+    /// Upstream sync: `doc_id` changed locally at `seq` and the upstream has
+    /// not acked it yet.
+    pub fn mark_upstream_dirty(&self, doc_id: &str, seq: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO upstream_dirty (doc_id, seq) VALUES (?1, ?2)
+             ON CONFLICT (doc_id) DO UPDATE SET seq = MAX(seq, excluded.seq)",
+            params![doc_id, seq],
+        )?;
+        Ok(())
+    }
+
+    /// Mark every stored doc as changed, for a workspace that was never
+    /// synced with this upstream.
+    pub fn mark_all_upstream_dirty(&self) -> Result<usize> {
+        let mut n = 0;
+        for (id, seq) in self.doc_seqs()? {
+            self.mark_upstream_dirty(&id, seq)?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// The upstream acked `doc_id` as of local `seq`: clear it unless it changed since.
+    pub fn clear_upstream_dirty(&self, doc_id: &str, upto: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM upstream_dirty WHERE doc_id = ?1 AND seq <= ?2",
+            params![doc_id, upto],
+        )?;
+        Ok(())
+    }
+
+    pub fn upstream_dirty(&self) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT doc_id, seq FROM upstream_dirty ORDER BY doc_id")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn upstream_dirty_count(&self) -> Result<usize> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM upstream_dirty", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|n| n as usize)
+    }
+
+    /// Remove every stored row and the snapshot of a doc, so it can be
+    /// stored again from scratch. Seqs are not reused.
+    pub fn drop_doc(&self, doc_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM updates WHERE doc_id = ?1", [doc_id])?;
+        self.conn
+            .execute("DELETE FROM snapshots WHERE doc_id = ?1", [doc_id])?;
         Ok(())
     }
 }

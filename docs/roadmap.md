@@ -24,8 +24,13 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
    - the vault manifest
    - the versioned sync protocol with sequence numbers
    - token auth
-3. ~~Desktop file bridge~~ Done: vault mode in `crates/nisaba-server` (`NISABA_VAULT_DIR`). Open: whether `.nisaba/` (schemas, views) syncs as records, a guard against mass deletes, macOS testing.
-3b. Upstream sync: the local server replicates its workspace to a remote server as a client, so the desktop works offline and syncs when online.
+3. ~~Desktop file bridge~~ Done: vault mode in `crates/nisaba-server` (`NISABA_VAULT_DIR`). `.md` files in `.nisaba/` (schemas, views) sync as records; other files there are ignored. A guard holds back mass deletes until confirmed or restored. Open: macOS testing.
+3b. ~~Upstream sync~~ Done: with `NISABA_UPSTREAM_URL` the local server replicates its workspace to a remote server as a client, so the desktop works offline and syncs when online. The remote settles path collisions and duplicate creations; the local server takes its decisions. Follow-ups:
+   - a UI for held-back deletes and for the upstream status
+   - per-user tokens upstream, so history shows who made a change rather than `upstream`
+   - test against a real `wss://` server and through a proxy; only `ws://` is tested
+   - a doc replaced by the upstream's version (duplicate creation) drops the local history of the losing version from that doc; the content lives on in the conflict copy
+   - first sync of a large workspace is one `sync` message (381 KB for 2,000 docs); split it for very large vaults
 4. A test harness with scripted clients that go offline, edit, rename, delete and reconnect. Port the spike checks into it. No feature work until it passes.
 
 ## Phase 2: web client

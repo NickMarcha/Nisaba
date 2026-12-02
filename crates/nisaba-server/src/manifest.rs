@@ -171,8 +171,19 @@ pub fn free_name(wanted: &str, taken: &BTreeSet<String>) -> String {
 /// Windows and macOS). The file that already held the path keeps it; the
 /// others get `name (2).md`, `name (3).md`, ordered by id. The new name is
 /// stored in the manifest, so it does not shift when the other file goes away.
+///
+/// Only paths held by at least one id in `only` are looked at: the ids the
+/// change being checked touched. A collision that arrived from an upstream
+/// server is left for that server to settle, so every device ends up with
+/// its decision.
+///
 /// Returns the renamed ids (manifest changes are uncommitted).
-pub fn resolve_collisions(manifest: &LoroDoc, before: &Entries, now: &Entries) -> Vec<String> {
+pub fn resolve_collisions(
+    manifest: &LoroDoc,
+    before: &Entries,
+    now: &Entries,
+    only: &BTreeSet<String>,
+) -> Vec<String> {
     let mut by_path: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for (id, e) in now {
         if let Some(p) = e.live_path() {
@@ -182,7 +193,7 @@ pub fn resolve_collisions(manifest: &LoroDoc, before: &Entries, now: &Entries) -
     let mut taken: BTreeSet<String> = by_path.keys().cloned().collect();
     let mut renamed = Vec::new();
     for (lower, ids) in &by_path {
-        if ids.len() < 2 {
+        if ids.len() < 2 || !ids.iter().any(|id| only.contains(*id)) {
             continue;
         }
         let held_before = |id: &&&str| {
@@ -319,7 +330,13 @@ mod tests {
         add(&m, "a", "Untitled.md");
         m.commit();
         let now = entries(&m);
-        assert_eq!(resolve_collisions(&m, &before, &now), vec!["a".to_string()]);
+        let none = BTreeSet::new();
+        assert!(resolve_collisions(&m, &before, &now, &none).is_empty());
+        let changed = changed_ids(&before, &now);
+        assert_eq!(
+            resolve_collisions(&m, &before, &now, &changed),
+            vec!["a".to_string()]
+        );
         m.commit();
         let after = entries(&m);
         assert_eq!(after["b"].path.as_deref(), Some("untitled.md"));

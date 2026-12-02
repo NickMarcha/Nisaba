@@ -30,6 +30,10 @@ futures-util = "0.3"
 urlencoding = "2"
 notify-debouncer-full = "0.8"
 sha2 = "0.10"
+# Upstream sync is a WebSocket client. TLS through rustls with the ring
+# provider (no cmake or nasm needed to build) and the system's root certificates.
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [dev-dependencies]
 tokio-tungstenite = "0.28"

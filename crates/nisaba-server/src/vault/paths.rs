@@ -6,8 +6,15 @@ use crate::markdown::safe_path;
 
 /// Folders the bridge never reads or writes, at any depth. Hidden folders and
 /// files (a name starting with `.`) are skipped as well, which also covers the
-/// bridge's own temp files.
-pub const SKIP_DIRS: &[&str] = &[".nisaba", ".git", ".obsidian", ".trash"];
+/// bridge's own temp files. The one exception is [`SHARED_DIR`].
+pub const SKIP_DIRS: &[&str] = &[".git", ".obsidian", ".trash"];
+
+/// Schemas and saved views: `.nisaba/` at the vault root. Its `.md` files are
+/// records like any other note and sync. Everything else in it (a legacy
+/// `views.json`, caches) is ignored. Nothing per-user or per-device belongs
+/// here, since the folder syncs; the server keeps its own state in the data
+/// folder.
+pub const SHARED_DIR: &str = ".nisaba";
 
 /// Where files go when their doc is deleted, relative to the vault root.
 pub const TRASH: &str = ".trash";
@@ -26,13 +33,15 @@ fn hidden_or_skipped(part: &str) -> bool {
 }
 
 /// True for a Markdown file the bridge should track: ends in `.md` and has no
-/// hidden or skipped component.
+/// hidden or skipped component, except `.nisaba` as the first one.
 pub fn tracked(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
     rel.len() > 3
         && rel.to_ascii_lowercase().ends_with(".md")
-        && rel
-            .split('/')
-            .all(|p| !p.is_empty() && !hidden_or_skipped(p))
+        && parts.iter().enumerate().all(|(i, p)| {
+            let shared = i == 0 && parts.len() > 1 && p.eq_ignore_ascii_case(SHARED_DIR);
+            !p.is_empty() && (shared || !hidden_or_skipped(p))
+        })
 }
 
 /// A manifest path the bridge may write: safe (no `..`, no drive letters, no
@@ -84,12 +93,19 @@ mod tests {
     fn tracked_paths() {
         assert!(tracked("a.md"));
         assert!(tracked("notes/Sub/A.MD"));
+        assert!(tracked(".nisaba/schemas/topic.md"));
+        assert!(tracked(".nisaba/views/pipeline.md"));
+        assert!(tracked(".nisaba/x.md"));
         for no in [
             ".a.md",
             ".git/x.md",
             "x/.obsidian/y.md",
             ".trash/a.md",
-            ".nisaba/views/v.md",
+            ".nisaba/views.json",
+            ".nisaba/.cache/v.md",
+            ".nisaba/views/.v.md.nisaba-tmp",
+            ".nisaba.md",
+            "sub/.nisaba/v.md",
             "a.txt",
             ".a.md.nisaba-tmp",
             "a.md~",
@@ -119,6 +135,7 @@ mod tests {
         assert!(writable("notes/a (2).md"));
         assert!(!writable("../a.md"));
         assert!(!writable(".git/a.md"));
+        assert!(writable(".nisaba/schemas/topic.md"));
         assert!(!writable("a:b.md"));
         assert!(!writable("C:/a.md"));
     }

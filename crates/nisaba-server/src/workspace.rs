@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use axum::body::Bytes;
 use loro::{CommitOptions, EncodedBlobMode, ExportMode, LoroDoc, VersionVector, ID};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 
 use crate::docmodel;
 use crate::manifest::{self, Entries};
@@ -38,6 +39,12 @@ pub enum Out {
 }
 
 pub type Outbox = UnboundedSender<Out>;
+
+/// Author of updates that came from the upstream server, in the update log.
+pub const UPSTREAM_AUTHOR: &str = "upstream";
+/// Meta keys for upstream sync.
+const META_UPSTREAM_URL: &str = "upstream_url";
+const META_UPSTREAM_SEQ: &str = "upstream_seq";
 
 pub enum Cmd {
     Hello {
@@ -67,7 +74,61 @@ pub enum Cmd {
     },
     /// Write every pending Markdown change now and reply when it is on disk.
     FlushMarkdown(mpsc::Sender<()>),
+    /// From the upstream link (see `crate::upstream`).
+    Upstream(UpCmd),
     Shutdown,
+}
+
+/// What the upstream link asks of the workspace. Its connection takes part
+/// like any client's (author [`UPSTREAM_AUTHOR`]); these commands add what a
+/// local server needs to act as a client of another one.
+pub enum UpCmd {
+    /// Register the link's connection. If the workspace was not synced with
+    /// `url` before, every doc is marked as changed and the upstream's seq
+    /// starts at 0.
+    Attach { conn: u64, out: Outbox, url: String },
+    /// For `hello`: the upstream seq last stored, and the docs changed since
+    /// the upstream last acked them, with their version vectors.
+    Snapshot(oneshot::Sender<UpSnapshot>),
+    /// For `push`: each doc exported from the upstream's version vector.
+    Export {
+        need: Vec<(String, VersionVector)>,
+        /// The local head seq at export time, and the updates.
+        reply: oneshot::Sender<UpExport>,
+    },
+    /// Updates from the upstream, applied like a client's `push` in one
+    /// transaction, which also stores `seq` as the upstream seq seen.
+    /// Replies `pushed` (or `error`) on the link's connection.
+    Apply {
+        conn: u64,
+        items: Vec<(String, Vec<u8>)>,
+        seq: i64,
+    },
+    /// The upstream stored these docs as of these local seqs; `seq` is the
+    /// upstream seq seen.
+    Acked { done: Vec<(String, i64)>, seq: i64 },
+    /// The upstream turned our version of `id` into a conflict copy and kept
+    /// another one: replace the stored doc with `bytes` (the upstream's
+    /// version), route later updates made on our version to `copy`, and tell
+    /// local clients to fetch `id` again.
+    Reset {
+        conn: u64,
+        id: String,
+        bytes: Vec<u8>,
+        copy: Option<String>,
+    },
+    /// How many docs wait to be sent upstream.
+    Pending(oneshot::Sender<usize>),
+}
+
+/// The local head seq at export time, and one update per doc.
+pub type UpExport = (i64, Vec<(String, Vec<u8>)>);
+
+pub struct UpSnapshot {
+    pub last_seq: i64,
+    /// The local head seq: the version vectors are as of this seq.
+    pub head: i64,
+    pub dirty: Vec<(String, VersionVector)>,
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +148,9 @@ pub struct Settings {
     pub busy_timeout: Duration,
     /// How often eviction and compaction run.
     pub maintenance_every: Duration,
+    /// Upstream sync is on: record which docs change locally, so they can
+    /// be sent to the upstream server.
+    pub upstream: bool,
 }
 
 pub struct Handle {
@@ -140,6 +204,7 @@ pub fn start(settings: Settings) -> Result<Handle, String> {
         md_dirty: HashMap::new(),
         writer,
         last_maintenance: Instant::now(),
+        upstream_failed: false,
         settings: settings.clone(),
     };
     actor.catch_up_markdown().map_err(|e| e.to_string())?;
@@ -262,6 +327,9 @@ struct Actor {
     /// None in vault mode.
     writer: Option<markdown::Writer>,
     last_maintenance: Instant,
+    /// An `UpCmd::Apply` failed in this upstream session, so the upstream
+    /// seq must not move past it until the link reconnects.
+    upstream_failed: bool,
 }
 
 impl Actor {
@@ -328,6 +396,7 @@ impl Actor {
                 }
                 let _ = done.send(());
             }
+            Cmd::Upstream(up) => self.upstream(up),
             Cmd::Shutdown => {}
         }
     }
@@ -469,26 +538,38 @@ impl Actor {
         self.send_to(conn, &msg, &[]);
     }
 
+    /// Apply several updates; a failed write aborts all of them.
+    fn apply_all(
+        &mut self,
+        author: &str,
+        items: &[(String, Vec<u8>)],
+        batch: &mut Batch,
+    ) -> Result<Vec<PushAck>, Reject> {
+        let mut acks = Vec::with_capacity(items.len());
+        for (id, bytes) in items {
+            let (seq, copy, error) = match self.apply(author, id, bytes, batch) {
+                Ok(a) => (a.seq, a.copy, None),
+                // A failed write aborts the whole push; nothing in it is stored.
+                Err(r) if r.code == code::STORAGE => return Err(r),
+                Err(r) => (None, None, Some(r.msg)),
+            };
+            acks.push(PushAck {
+                id: id.clone(),
+                seq,
+                copy,
+                error,
+            });
+        }
+        Ok(acks)
+    }
+
     fn push(&mut self, conn: u64, items: Vec<(String, Vec<u8>)>) {
         let author = self.author(conn);
-        let result = self.transaction(conn, |actor, batch| {
-            let mut acks = Vec::with_capacity(items.len());
-            for (id, bytes) in &items {
-                let (seq, copy, error) = match actor.apply(&author, id, bytes, batch) {
-                    Ok(a) => (a.seq, a.copy, None),
-                    // A failed write aborts the whole push; nothing in it is stored.
-                    Err(r) if r.code == code::STORAGE => return Err(r),
-                    Err(r) => (None, None, Some(r.msg)),
-                };
-                acks.push(PushAck {
-                    id: id.clone(),
-                    seq,
-                    copy,
-                    error,
-                });
-            }
-            Ok(acks)
-        });
+        let result = self.transaction(conn, |actor, batch| actor.apply_all(&author, &items, batch));
+        self.reply_pushed(conn, result);
+    }
+
+    fn reply_pushed(&mut self, conn: u64, result: Result<Vec<PushAck>, Reject>) {
         let msg = match result {
             Ok(acks) => ServerMsg::Pushed {
                 seq: self.storage.head_seq().unwrap_or(0),
@@ -642,8 +723,17 @@ impl Actor {
             });
         }
         if !before.is_empty() && !roots.is_empty() {
-            // A second creation of a doc that already exists: keep the first.
             self.docs.remove(id);
+            if author == UPSTREAM_AUTHOR {
+                // The upstream has another creation of a doc we have. It
+                // decides which one keeps the id, when our version reaches
+                // it; until then neither is merged here.
+                return Err(reject(
+                    code::CONFLICT_COPY,
+                    format!("{id} was created on another device too; waiting for the upstream to decide which version keeps the id"),
+                ));
+            }
+            // A second creation of a doc that already exists: keep the first.
             return self.divert(author, id, bytes, &roots, b);
         }
         let seq = self.store(
@@ -675,7 +765,16 @@ impl Actor {
         to: To,
         b: &mut Batch,
     ) -> Result<i64, Reject> {
-        match self.storage.append(id, bytes, peers, author) {
+        let stored = self
+            .storage
+            .append(id, bytes, peers, author)
+            .and_then(|seq| {
+                if self.settings.upstream && author != UPSTREAM_AUTHOR {
+                    self.storage.mark_upstream_dirty(id, seq)?;
+                }
+                Ok(seq)
+            });
+        match stored {
             Ok(seq) => {
                 b.touched.insert(id.to_string());
                 b.send(
@@ -866,8 +965,14 @@ impl Actor {
             let doc_vv = self.live(id).map_err(storage_err)?.oplog_vv();
             manifest::restore_if_edited(&self.manifest, id, entry, &doc_vv);
         }
-        let mid = manifest::entries(&self.manifest);
-        manifest::resolve_collisions(&self.manifest, &before_entries, &mid);
+        // Path collisions in what came from the upstream are the upstream's
+        // to settle; the local server takes its decision when it arrives.
+        if author != UPSTREAM_AUTHOR {
+            let mid = manifest::entries(&self.manifest);
+            let mut only = changed;
+            only.extend(manifest::changed_ids(&now, &mid));
+            manifest::resolve_collisions(&self.manifest, &before_entries, &mid, &only);
+        }
         self.commit_manifest(&vv0, "server: manifest rules", b)?;
         Ok(Applied {
             seq: Some(seq),
@@ -884,7 +989,8 @@ impl Actor {
         b: &mut Batch,
     ) -> Result<(), Reject> {
         let pending = manifest::entries(&self.manifest);
-        manifest::resolve_collisions(&self.manifest, &self.entries, &pending);
+        let only = manifest::changed_ids(&self.entries, &pending);
+        manifest::resolve_collisions(&self.manifest, &self.entries, &pending, &only);
         self.manifest
             .commit_with(CommitOptions::new().commit_msg(msg).timestamp(now_secs()));
         let after = self.manifest.oplog_vv();
@@ -907,6 +1013,197 @@ impl Actor {
         b.touched.extend(manifest::changed_ids(&self.entries, &now));
         self.entries = now;
         Ok(())
+    }
+
+    // ---- upstream link ----------------------------------------------------
+
+    fn upstream(&mut self, cmd: UpCmd) {
+        match cmd {
+            UpCmd::Attach { conn, out, url } => {
+                self.conns.insert(
+                    conn,
+                    Conn {
+                        out,
+                        author: UPSTREAM_AUTHOR.into(),
+                    },
+                );
+                if let Err(e) = self.attach_upstream(&url) {
+                    tracing::error!(error = %e, "upstream: could not set up the link");
+                }
+            }
+            UpCmd::Snapshot(reply) => {
+                self.upstream_failed = false;
+                match self.upstream_snapshot() {
+                    Ok(s) => {
+                        let _ = reply.send(s);
+                    }
+                    Err(e) => tracing::error!(error = %e, "upstream: could not read changed docs"),
+                }
+            }
+            UpCmd::Export { need, reply } => {
+                let mut items = Vec::with_capacity(need.len());
+                for (id, vv) in need {
+                    match self.live(&id).map(|d| d.export(ExportMode::updates(&vv))) {
+                        Ok(Ok(bytes)) => items.push((id, bytes)),
+                        Ok(Err(e)) => tracing::warn!(id, error = %e, "upstream: export failed"),
+                        Err(e) => tracing::warn!(id, error = %e, "upstream: could not load doc"),
+                    }
+                }
+                let head = self.storage.head_seq().unwrap_or(0);
+                let _ = reply.send((head, items));
+            }
+            UpCmd::Apply { conn, items, seq } => {
+                let result = self.transaction(conn, |actor, batch| {
+                    let acks = actor.apply_all(UPSTREAM_AUTHOR, &items, batch)?;
+                    actor
+                        .storage
+                        .set_meta(META_UPSTREAM_SEQ, &seq.to_string())
+                        .map_err(storage_err)?;
+                    Ok(acks)
+                });
+                if result.is_err() {
+                    self.upstream_failed = true;
+                }
+                self.reply_pushed(conn, result);
+            }
+            UpCmd::Acked { done, seq } => {
+                let r = (|| {
+                    self.storage.begin()?;
+                    for (id, upto) in &done {
+                        self.storage.clear_upstream_dirty(id, *upto)?;
+                    }
+                    if !self.upstream_failed {
+                        self.storage.set_meta(META_UPSTREAM_SEQ, &seq.to_string())?;
+                    }
+                    self.storage.commit()
+                })();
+                if let Err(e) = r {
+                    self.storage.rollback();
+                    tracing::warn!(error = %e, "upstream: could not record acks");
+                }
+            }
+            UpCmd::Reset {
+                conn,
+                id,
+                bytes,
+                copy,
+            } => self.upstream_reset(conn, id, bytes, copy),
+            UpCmd::Pending(reply) => {
+                let _ = reply.send(self.storage.upstream_dirty_count().unwrap_or(0));
+            }
+        }
+    }
+
+    fn attach_upstream(&mut self, url: &str) -> rusqlite::Result<()> {
+        if self.storage.meta(META_UPSTREAM_URL)?.as_deref() == Some(url) {
+            return Ok(());
+        }
+        // Never synced with this server: it may lack anything we have.
+        self.storage.begin()?;
+        let r = (|| {
+            self.storage.set_meta(META_UPSTREAM_URL, url)?;
+            self.storage.set_meta(META_UPSTREAM_SEQ, "0")?;
+            self.storage.mark_all_upstream_dirty()
+        })();
+        match r {
+            Ok(n) => {
+                self.storage.commit()?;
+                tracing::info!(
+                    url,
+                    docs = n,
+                    "upstream: new upstream, every doc will be offered"
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.storage.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    fn upstream_snapshot(&mut self) -> rusqlite::Result<UpSnapshot> {
+        let last_seq = self
+            .storage
+            .meta(META_UPSTREAM_SEQ)?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let head = self.storage.head_seq()?;
+        let mut dirty = Vec::new();
+        for (id, _) in self.storage.upstream_dirty()? {
+            let vv = self.live(&id)?.oplog_vv();
+            dirty.push((id, vv));
+        }
+        Ok(UpSnapshot {
+            last_seq,
+            head,
+            dirty,
+        })
+    }
+
+    fn upstream_reset(&mut self, conn: u64, id: String, bytes: Vec<u8>, copy: Option<String>) {
+        if id == MANIFEST_ID || !valid_id(&id) {
+            return;
+        }
+        let fresh = LoroDoc::new();
+        if !matches!(import_guarded(&fresh, &bytes), Ok(s) if s.pending.is_none()) {
+            tracing::warn!(
+                id,
+                "upstream: the upstream's version does not import; not replacing"
+            );
+            return;
+        }
+        let old_roots = match self.live(&id) {
+            Ok(doc) => new_roots(doc, &VersionVector::new(), &doc.oplog_vv()),
+            Err(e) => {
+                tracing::warn!(id, error = %e, "upstream: could not load doc");
+                return;
+            }
+        };
+        let peers = peers_advanced(&VersionVector::new(), &fresh.oplog_vv());
+        let result = self.transaction(conn, |actor, b| {
+            let s = &actor.storage;
+            s.drop_doc(&id).map_err(storage_err)?;
+            s.append(&id, &bytes, &peers, UPSTREAM_AUTHOR)
+                .map_err(storage_err)?;
+            s.clear_upstream_dirty(&id, i64::MAX).map_err(storage_err)?;
+            if let Some(copy) = &copy {
+                for peer in &old_roots {
+                    s.add_diversion(&id, peer, copy).map_err(storage_err)?;
+                }
+            }
+            b.touched.insert(id.clone());
+            b.send(
+                To::Others,
+                &ServerMsg::Error {
+                    code: code::CONFLICT_COPY.into(),
+                    msg: format!(
+                        "{id} was replaced by the upstream's version; drop the local replica and fetch it again"
+                    ),
+                    id: Some(id.clone()),
+                    reference: None,
+                },
+                &[],
+            );
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                self.docs.insert(
+                    id.clone(),
+                    Live {
+                        doc: fresh,
+                        used: Instant::now(),
+                    },
+                );
+                tracing::warn!(
+                    id,
+                    ?copy,
+                    "upstream: replaced our version of a doc with the upstream's"
+                );
+            }
+            Err(r) => tracing::warn!(id, error = r.msg, "upstream: could not replace doc"),
+        }
     }
 
     // ---- background work -------------------------------------------------

@@ -34,6 +34,15 @@ pub struct Config {
     pub vault_watch_debounce: Duration,
     /// Wait this long after a vault file disappears before deleting its doc.
     pub vault_delete_grace: Duration,
+    /// When files deleted on disk count as a mass delete, which is held back.
+    pub vault_delete_guard: crate::vault::guard::Limits,
+    /// Upstream sync: replicate the workspace to this server's `/sync`
+    /// (`ws://` or `wss://`), as a client of it.
+    pub upstream_url: Option<String>,
+    pub upstream_token: Option<String>,
+    /// First wait before reconnecting to the upstream; doubles up to `upstream_backoff_max`.
+    pub upstream_backoff_min: Duration,
+    pub upstream_backoff_max: Duration,
 }
 
 impl Default for Config {
@@ -56,6 +65,11 @@ impl Default for Config {
             vault_dir: None,
             vault_watch_debounce: Duration::from_millis(100),
             vault_delete_grace: Duration::from_millis(500),
+            vault_delete_guard: crate::vault::guard::Limits::default(),
+            upstream_url: None,
+            upstream_token: None,
+            upstream_backoff_min: Duration::from_millis(500),
+            upstream_backoff_max: Duration::from_secs(60),
         }
     }
 }
@@ -132,6 +146,31 @@ impl Config {
             vault_dir: var("NISABA_VAULT_DIR").map(PathBuf::from),
             vault_watch_debounce: d.vault_watch_debounce,
             vault_delete_grace: d.vault_delete_grace,
+            vault_delete_guard: crate::vault::guard::Limits {
+                files: num(
+                    "NISABA_VAULT_DELETE_GUARD_FILES",
+                    d.vault_delete_guard.files as u64,
+                )? as usize,
+                percent: u32::try_from(num(
+                    "NISABA_VAULT_DELETE_GUARD_PERCENT",
+                    u64::from(d.vault_delete_guard.percent),
+                )?)
+                .ok()
+                .filter(|p| *p <= 100)
+                .ok_or("NISABA_VAULT_DELETE_GUARD_PERCENT must be between 0 and 100")?,
+            },
+            upstream_url: match var("NISABA_UPSTREAM_URL") {
+                Some(u) if u.starts_with("ws://") || u.starts_with("wss://") => Some(u),
+                Some(u) => {
+                    return Err(format!(
+                        "NISABA_UPSTREAM_URL must start with ws:// or wss://, got {u:?}"
+                    ))
+                }
+                None => None,
+            },
+            upstream_token: var("NISABA_UPSTREAM_TOKEN"),
+            upstream_backoff_min: d.upstream_backoff_min,
+            upstream_backoff_max: d.upstream_backoff_max,
         })
     }
 }

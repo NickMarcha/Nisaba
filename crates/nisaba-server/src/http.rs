@@ -1,5 +1,6 @@
-//! HTTP: `/healthz`, the `/sync` WebSocket and `/api/vault/status` behind
-//! the token, and the web client's static files.
+//! HTTP: `/healthz`, and behind the token the `/sync` WebSocket,
+//! `/api/vault/status`, `/api/vault/deletes` and `/api/upstream/status`; the
+//! web client's static files.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +12,7 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use tower_http::services::{ServeDir, ServeFile};
@@ -37,6 +38,7 @@ pub struct Registry {
 pub struct AppState {
     pub registry: Registry,
     pub vault: Option<Arc<crate::vault::Handle>>,
+    pub upstream: Option<Arc<crate::upstream::Handle>>,
     pub token: Option<String>,
     pub max_message_bytes: usize,
     next_conn: AtomicU64,
@@ -48,10 +50,12 @@ pub fn router(
     max_message_bytes: usize,
     web_dir: Option<&std::path::Path>,
     vault: Option<Arc<crate::vault::Handle>>,
+    upstream: Option<Arc<crate::upstream::Handle>>,
 ) -> Router {
     let state = Arc::new(AppState {
         registry,
         vault,
+        upstream,
         token,
         max_message_bytes,
         next_conn: AtomicU64::new(1),
@@ -59,6 +63,8 @@ pub fn router(
     let sync = Router::new()
         .route("/sync", get(sync_ws))
         .route("/api/vault/status", get(vault_status))
+        .route("/api/vault/deletes", post(vault_deletes))
+        .route("/api/upstream/status", get(upstream_status))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -82,6 +88,55 @@ async fn vault_status(State(state): State<Arc<AppState>>) -> Response {
     match &state.vault {
         Some(v) => axum::Json(v.status_json()).into_response(),
         None => (StatusCode::NOT_FOUND, "vault mode is off").into_response(),
+    }
+}
+
+/// The upstream link: connected or not, the remote seq, docs waiting to be
+/// sent, the last error. 404 without upstream sync.
+async fn upstream_status(State(state): State<Arc<AppState>>) -> Response {
+    match &state.upstream {
+        Some(u) => axum::Json(u.status_json().await).into_response(),
+        None => (StatusCode::NOT_FOUND, "upstream sync is off").into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DeletesBody {
+    action: String,
+}
+
+/// `{"action": "confirm" | "restore"}`: apply the deletes the guard held
+/// back, or write those files back from their docs.
+async fn vault_deletes(
+    State(state): State<Arc<AppState>>,
+    body: Result<axum::Json<DeletesBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    use crate::vault::DeleteAction;
+    let Some(vault) = state.vault.clone() else {
+        return (StatusCode::NOT_FOUND, "vault mode is off").into_response();
+    };
+    let action = match body.as_ref().map(|b| b.action.as_str()) {
+        Ok("confirm") => DeleteAction::Confirm,
+        Ok("restore") => DeleteAction::Restore,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "send {\"action\": \"confirm\"} or {\"action\": \"restore\"}",
+            )
+                .into_response()
+        }
+    };
+    let done = tokio::task::spawn_blocking(move || vault.resolve_deletes(action))
+        .await
+        .ok()
+        .flatten();
+    match done {
+        Some(n) => axum::Json(serde_json::json!({
+            "action": if action == DeleteAction::Confirm { "confirm" } else { "restore" },
+            "files": n,
+        }))
+        .into_response(),
+        None => (StatusCode::SERVICE_UNAVAILABLE, "the vault bridge stopped").into_response(),
     }
 }
 

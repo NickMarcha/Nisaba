@@ -2,7 +2,7 @@
 
 The sync server from the rebuild: it stores each workspace's Loro documents in one SQLite file, relays changes between clients over a WebSocket, and keeps a Markdown copy of every workspace on disk. In [vault mode](#vault-mode) the Markdown folder works both ways: edits made to the files by other programs are merged back into the documents. See [docs/architecture.md](../../docs/architecture.md) for where it fits and [PROTOCOL.md](PROTOCOL.md) for the wire protocol.
 
-It replaces `apps/sync-server`, the prototype server, which keeps running until the clients move over. This crate only has `single` mode so far: one workspace per server.
+It replaces `apps/sync-server`, the prototype server, which keeps running until the clients move over. This crate only has `single` mode so far: one workspace per server. With [upstream sync](#upstream-sync) a server can also replicate its workspace to another server, as the desktop app will do.
 
 ## Running
 
@@ -16,7 +16,9 @@ NISABA_TOKEN=change-me NISABA_DATA_DIR=/srv/nisaba cargo run --release
 Routes:
 
 - `/sync`: the WebSocket, behind the token
-- `/api/vault/status`: in vault mode, the files the bridge could not import and why, behind the token (404 otherwise)
+- `/api/vault/status`: in vault mode, the files the bridge could not import and why, and the deletes the [guard](#mass-delete-guard) is holding back, behind the token (404 otherwise)
+- `POST /api/vault/deletes`: in vault mode, `{"action": "confirm"}` or `{"action": "restore"}` for held-back deletes, behind the token
+- `/api/upstream/status`: with [upstream sync](#upstream-sync), the state of the link, behind the token (404 otherwise)
 - `/healthz`: `ok`, no token
 - everything else: the web client from `NISABA_WEB_DIR`, if set, with the same content security policy as the prototype server
 
@@ -35,6 +37,10 @@ Routes:
 | `NISABA_DOC_IDLE_SECS` | `600` | Drop a doc from memory after this long unused |
 | `NISABA_MARKDOWN_DEBOUNCE_MS` | `500` | Wait this long after the last change before writing a file's Markdown copy (or vault file) |
 | `NISABA_VAULT_DIR` | unset | Vault mode: keep this folder and the workspace in step both ways, instead of writing `markdown/` |
+| `NISABA_VAULT_DELETE_GUARD_FILES` | `20` | Vault mode: hold back disk deletes of more than this many files at once... |
+| `NISABA_VAULT_DELETE_GUARD_PERCENT` | `25` | ...that are also more than this percentage of the vault (0 to 100). Both must be passed. |
+| `NISABA_UPSTREAM_URL` | unset | Upstream sync: `ws://` or `wss://` URL of another server's `/sync`. Add `?workspace=<name>` for a remote workspace with another name than the local one. |
+| `NISABA_UPSTREAM_TOKEN` | unset | Token for the upstream, sent as `Authorization: Bearer` |
 | `NISABA_LORO_MEMORY_MB` | unset | Soft memory budget for all live Loro docs. Above it Loro frees caches. |
 | `NISABA_MAX_MESSAGE_MB` | `256` | Largest WebSocket message accepted |
 | `RUST_LOG` | `info` | Log filter |
@@ -61,6 +67,9 @@ Tables in `workspace.db`:
 | `diverted(doc_id, peer, copy_id)` | Duplicate creations turned into conflict copies, so later updates from that device follow the copy |
 | `md_files(doc_id, path, seq)` | Where each doc's Markdown copy was last written, and how current it is |
 | `vault_files(doc_id, path, hash, frontiers)` | Vault mode: what the bridge last wrote to or read from each doc's file, the content hash, and the doc version it matches |
+| `upstream_dirty(doc_id, seq)` | Upstream sync: docs changed locally that the upstream has not acked, with the local seq of the latest change. Written in the same transaction as the update. |
+
+With upstream sync, `meta` also holds `upstream_url` and `upstream_seq`, the last upstream seq whose updates are stored here.
 
 The manifest is a doc like the others, with the id `_manifest`. Loading a doc means importing its snapshot, then its rows after `upto_seq`.
 
@@ -86,7 +95,7 @@ NISABA_VAULT_DIR=~/Notes NISABA_TOKEN=change-me cargo run --release
 
 ### What it does
 
-On start the bridge reads every `.md` file in the folder. It skips `.nisaba/`, `.git/`, `.obsidian/`, `.trash/` and any other file or folder whose name starts with a dot (`SKIP_DIRS` in `src/vault/paths.rs`).
+On start the bridge reads every `.md` file in the folder. It skips `.git/`, `.obsidian/`, `.trash/` and any other file or folder whose name starts with a dot (`SKIP_DIRS` in `src/vault/paths.rs`), except `.nisaba/` at the top of the vault (see [below](#schemas-and-views-in-nisaba)).
 
 - A file without an `id` gets a new one, written into its frontmatter, and a new doc.
 - A file with an `id` the workspace does not know (from git, a backup, another vault) keeps it. Its doc is created the same way on every device: a peer id derived from the id and the content, timestamp 0 and the message `seed`. Two devices that adopt the same file make identical changes, which merge into one doc instead of a doubled body. If the content differs, the workspace keeps the first and stores the second as a conflict copy, `name (conflict).md`.
@@ -116,6 +125,24 @@ When a doc changes through sync, the bridge waits `NISABA_MARKDOWN_DEBOUNCE_MS`,
 
 A file deleted on disk becomes a manifest delete after 500 ms, unless its id shows up at another path first (a rename). The delete records the doc version that was last on disk, so an edit from another device that the user never saw brings the file back (edits beat deletes).
 
+### Schemas and views in `.nisaba/`
+
+Schemas and saved views are Markdown files under `.nisaba/`, for example `.nisaba/schemas/topic.md` and `.nisaba/views/pipeline.md`. They are records like any other note: they get an `id`, a manifest entry and a doc, they merge, they have history, and they sync to other devices.
+
+Only `.md` files there are tracked. Anything else in `.nisaba/` (a `views.json` from the prototype, a cache) is ignored, and so are hidden files and folders inside it. Since the folder syncs, nothing per-user or per-device belongs in it, such as the last open view or column widths. The server writes no such state; its own state is in the data folder.
+
+### Mass-delete guard
+
+An emptied vault folder, a bad git checkout or a sync tool that wipes files would otherwise turn into deletes on every device. When the bridge would delete more than `NISABA_VAULT_DELETE_GUARD_FILES` files (20) that are also more than `NISABA_VAULT_DELETE_GUARD_PERCENT` of the files it tracks (25%), it holds the deletes back instead:
+
+- Every file whose delete is waiting counts towards one batch, since a folder emptied at once reaches the bridge as a burst of watcher events. Deletes applied in the last 10 seconds count too, which catches a slow wipe. The startup scan checks the files that went missing while the server was stopped the same way.
+- While deletes are held, the docs stay live everywhere and their files are not written back. Edits and new files keep syncing. Further disk deletes join the held ones.
+- `GET /api/vault/status` lists them under `paused_deletes` (`count`, `since`, `files`).
+- `POST /api/vault/deletes` with `{"action": "confirm"}` sends the deletes, as one manifest change. `{"action": "restore"}` writes the files back from their docs, with any edits made meanwhile. Both reply `{"action", "files"}`.
+- A file that comes back on its own (restored from git, moved back) leaves the held set. Held deletes are not stored: after a restart the startup scan finds the files missing again and holds them again.
+
+The decision is `guard::decide` in `src/vault/guard.rs`. Deletes from other devices are not checked; they already move files to `.trash/`.
+
 ### Threads
 
 The bridge is a client of the workspace actor, like a WebSocket connection, with its own replica of every doc. It runs on its own thread (`vault-bridge`) and does all parsing, projection and file I/O there. The actor does no Markdown work in vault mode, so a slow disk or a large projection never holds up sync. A second thread forwards frames from the actor, and `notify` runs the watcher on its own threads. The bridge's updates go through the actor's usual path, author `vault`, so the manifest rules apply to them as to anyone's.
@@ -128,6 +155,35 @@ The replica doubles the memory used for docs. For a desktop vault this is a few 
 - If the folder is missing at start and the bridge has written to it before (an unmounted drive), the server refuses to start.
 - Manifest paths come from other devices and are checked before writing: no `..`, no absolute paths or drive letters, nothing inside skipped or hidden folders.
 
+## Upstream sync
+
+`NISABA_UPSTREAM_URL` makes the server a client of another server for its workspace. This is how the desktop app will work: the server runs locally in vault mode, local clients and the vault folder talk to it, and it replicates to the shared server whenever it can reach it.
+
+```
+NISABA_VAULT_DIR=~/Notes NISABA_UPSTREAM_URL=wss://notes.example.com/sync \
+  NISABA_UPSTREAM_TOKEN=team-token cargo run --release
+```
+
+The link (`src/upstream.rs`) uses the ordinary [protocol](PROTOCOL.md):
+
+- Toward the local workspace it is one more connection, author `upstream`. It gets every update stored locally, and forwards it upstream with the local seq as `ref`. What comes from the upstream is applied through the same code path as a client's `push`, so manifest rules, the vault bridge and the Markdown copy see it like any other update. The workspace never sends a connection its own updates, so nothing from the upstream goes back to it, and an update both sides already have adds nothing on either.
+- Each local update marks its doc in `upstream_dirty`, in the transaction that stores it. The upstream's seq is stored in the transaction that stores the upstream's updates. On every connection the link sends `hello` with that seq and the marked docs with their version vectors, applies the `sync` reply, pushes what the upstream asks for, and clears a mark when the upstream acks the doc as of that local seq. A restart or a crash resumes from what is on disk. A change that reaches the upstream twice (an ack lost with the connection) is stored once, since the second copy adds nothing.
+- When the upstream cannot be reached, local clients and the vault keep working. The link retries after a wait that starts at 0.5 s and doubles up to 60 s, with jitter (each wait is between half and all of it). It pings every 20 s and treats 60 s of silence as a lost connection.
+- `GET /api/upstream/status` shows `connected`, `connected_since`, `last_seq`, `pending` (marked docs), `last_error` and message and byte counts.
+
+The upstream is the authority for the shared workspace:
+
+- **Path collisions** in updates from the upstream are not settled locally. The upstream settles them when the local server's own entry reaches it, and the local server takes that decision. Collisions caused by local clients are still settled locally; the upstream then sees no collision. When the bridge has to write a file where another doc's file still is, it waits for that file to move rather than picking another name.
+- **Edits beat deletes** runs on both sides. Both reach the same answer, and the second restore changes nothing.
+- **Duplicate creations**: if the upstream sends a second creation of a doc the local server has, it is not merged locally. When the upstream answers the local push with `copy`, the link fetches the upstream's version in full, stores it in place of the local one, records that later local edits to the old version go to the copy, and sends local clients `error {code: conflict_copy, id}` without a `ref`, which tells them to fetch the doc again. The vault bridge does that and rewrites the file.
+- Other refusals are logged and shown as `last_error`. After `missing_deps` or `storage` the link reconnects, which offers the marked docs again.
+
+Presence (`eph`) is relayed both ways.
+
+When `NISABA_UPSTREAM_URL` changes, every local doc is marked and the upstream seq starts at 0, so the new upstream gets everything it lacks. TLS uses rustls with the system's root certificates.
+
+Reconnecting after offline work costs one round trip: in the tests, a 2,000-doc vault with 10 files changed on the desktop and 10 docs changed on the server took 2 messages each way, 2.3 KB up and 1.8 KB down.
+
 ## Code
 
 | Module | Does |
@@ -137,7 +193,8 @@ The replica doubles the memory used for docs. For a desktop vault this is a few 
 | `workspace` | The actor: one thread per workspace that owns the live docs, the manifest, the connections and the transaction around each message |
 | `manifest` | Reading the manifest, and the rules: edits beat deletes, collisions, conflict copies |
 | `markdown` | The thread that writes the Markdown copy |
-| `vault` | Vault mode: `bridge` (state, link to the actor), `import` (files changed on disk), `writeout` (writes, moves, trash), `scan` (startup), `merge` (seeding, base choice, fork import), `disk` (file I/O with retries), `paths` (skip list, reserved names) |
+| `vault` | Vault mode: `bridge` (state, link to the actor), `import` (files changed on disk), `writeout` (writes, moves, trash), `scan` (startup), `merge` (seeding, base choice, fork import), `guard` (mass-delete decision), `disk` (file I/O with retries), `paths` (skip list, `.nisaba/`, reserved names) |
+| `upstream` | Upstream sync: the link to another server |
 | `docmodel` | The doc layout (`body`, `props`, `set:<key>`) and conversion to and from Markdown |
 | `http` | Routes, token check, the per-connection loop |
 | `config` | Environment variables |
@@ -152,4 +209,4 @@ cargo clippy --all-targets -- -D warnings
 cargo test --test js_interop -- --ignored --nocapture   # needs Node and loro-crdt
 ```
 
-The integration tests in `tests/sync.rs` start a server on a random port and connect clients built on the `loro` crate. `tests/vault.rs` runs servers in vault mode on temporary folders and edits the files the way editors, agents and git do, with the test client standing in for other devices. The JavaScript test starts the server and runs `tests/interop.mjs` with `loro-crdt` from `spikes/loro-sync/node_modules`, or from the folder in `LORO_CRDT`.
+The integration tests in `tests/sync.rs` start a server on a random port and connect clients built on the `loro` crate. `tests/vault.rs` runs servers in vault mode on temporary folders and edits the files the way editors, agents and git do, with the test client standing in for other devices. `tests/upstream.rs` runs three servers: a remote one and two local ones in vault mode with it as their upstream, behind TCP proxies the tests cut and restore to take a device offline. The JavaScript test starts the server and runs `tests/interop.mjs` with `loro-crdt` from `spikes/loro-sync/node_modules`, or from the folder in `LORO_CRDT`.

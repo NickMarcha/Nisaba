@@ -869,3 +869,278 @@ async fn write_waits_out_a_file_locked_by_another_process() {
     assert_eq!(updates(&server), 0, "the retried write echoed back");
     server.shutdown().await;
 }
+
+// ---- .nisaba/ -------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schemas_and_views_under_dot_nisaba_sync_like_notes() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let schema =
+        "---\ntype: schema\nname: topic\nversion: 1\n---\nTopics in the content pipeline.\n";
+    write(v, ".nisaba/schemas/topic.md", schema);
+    write(v, ".nisaba/views.json", "{\"legacy\": true}\n");
+    write(v, ".nisaba/.cache/x.md", "local cache\n");
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+
+    // The schema is a record: it got an id, a manifest entry and a doc.
+    let on_disk = read(v, ".nisaba/schemas/topic.md").unwrap();
+    let schema_id = id_in(&on_disk).expect("the schema got an id");
+    assert_eq!(
+        path_of(&remote, &schema_id).as_deref(),
+        Some(".nisaba/schemas/topic.md")
+    );
+    assert!(remote.markdown(&schema_id).contains("name: topic"));
+    // Everything else in .nisaba/ is left alone.
+    assert_eq!(remote.entries().len(), 1, "{:?}", remote.entries());
+    assert_eq!(
+        read(v, ".nisaba/views.json").unwrap(),
+        "{\"legacy\": true}\n"
+    );
+    assert_eq!(read(v, ".nisaba/.cache/x.md").unwrap(), "local cache\n");
+
+    // Another device edits the schema and adds a saved view.
+    remote
+        .edit(&schema_id, |d| {
+            d.get_map("props").insert("version", 2).unwrap();
+        })
+        .await;
+    remote
+        .create(
+            "view01",
+            ".nisaba/views/pipeline.md",
+            "---\nid: view01\ntype: view\nlayout: kanban\n---\n",
+        )
+        .await;
+    eventually("schema edit and view on disk", || {
+        read(v, ".nisaba/schemas/topic.md").is_some_and(|s| s.contains("version: 2"))
+            && read(v, ".nisaba/views/pipeline.md").is_some_and(|s| s.contains("layout: kanban"))
+    })
+    .await;
+
+    // Edits on disk go the other way.
+    let edited = read(v, ".nisaba/schemas/topic.md")
+        .unwrap()
+        .replace("Topics in", "All topics in");
+    write(v, ".nisaba/schemas/topic.md", &edited);
+    until(&mut remote, "schema edit from disk", |c| {
+        c.text(&schema_id).starts_with("All topics in")
+    })
+    .await;
+
+    // New non-Markdown files in .nisaba/ stay out of the workspace.
+    write(
+        v,
+        ".nisaba/local-state.json",
+        "{\"column_widths\": [1, 2]}\n",
+    );
+    write(v, ".nisaba/views/board.json", "{}\n");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.flush_vault().await;
+    remote.pump_for(Duration::from_millis(100)).await;
+    assert_eq!(remote.entries().len(), 2, "{:?}", remote.entries());
+    assert!(server.vault().unwrap().status.lock().unwrap().is_empty());
+    assert_eq!(
+        read(v, ".nisaba/local-state.json").unwrap(),
+        "{\"column_widths\": [1, 2]}\n"
+    );
+
+    // Deleting a view on disk deletes the record; the file goes to .trash.
+    std::fs::remove_file(v.join(".nisaba/views/pipeline.md")).unwrap();
+    until(&mut remote, "view deleted", |c| {
+        c.entries().get("view01").is_some_and(|e| e.deleted)
+    })
+    .await;
+    server.shutdown().await;
+}
+
+// ---- mass-delete guard ------------------------------------------------------
+
+fn write_notes(v: &Path, n: usize) {
+    for i in 0..n {
+        write(v, &format!("notes/n{i:02}.md"), &format!("# Note {i}\n"));
+    }
+}
+
+fn md_files(v: &Path) -> usize {
+    names(&v.join("notes"))
+        .iter()
+        .filter(|n| n.ends_with(".md"))
+        .count()
+}
+
+async fn paused_count(s: &RunningServer) -> usize {
+    get_json(s.addr, "/api/vault/status").await["paused_deletes"]["count"]
+        .as_u64()
+        .unwrap() as usize
+}
+
+async fn post_deletes(s: &RunningServer, action: &str) -> serde_json::Value {
+    let body = format!("{{\"action\": \"{action}\"}}");
+    let (code, reply) = http(
+        s.addr,
+        "POST",
+        "/api/vault/deletes",
+        Some(TOKEN),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(code, 200, "{reply}");
+    serde_json::from_str(&reply).unwrap()
+}
+
+fn deleted(c: &Client) -> usize {
+    c.entries().values().filter(|e| e.deleted).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn emptying_the_vault_folder_pauses_the_deletes() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    write_notes(v, 30);
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    assert_eq!(remote.entries().len(), 30);
+    server.flush_vault().await;
+
+    // Someone empties the folder.
+    std::fs::remove_dir_all(v.join("notes")).unwrap();
+    let mut count = 0;
+    for _ in 0..200 {
+        count = paused_count(&server).await;
+        if count == 30 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(count, 30);
+    let status = get_json(server.addr, "/api/vault/status").await;
+    println!("status while paused: {}", status["paused_deletes"]["since"]);
+    assert_eq!(status["paused_deletes"]["files"][0], "notes/n00.md");
+    // Past the delete grace: nothing was deleted in the workspace.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    server.flush_vault().await;
+    remote.pump_for(Duration::from_millis(100)).await;
+    assert_eq!(deleted(&remote), 0);
+
+    // While paused, edits and new files keep syncing; held files stay off disk.
+    let some = id_at(&remote, "notes/n05.md").unwrap();
+    remote
+        .edit(&some, |d| {
+            d.get_text("body").insert(0, "remote edit. ").unwrap()
+        })
+        .await;
+    write(v, "fresh.md", "# Fresh\n");
+    until(&mut remote, "new file synced while paused", |c| {
+        id_at(c, "fresh.md").is_some()
+    })
+    .await;
+    server.flush_vault().await;
+    assert!(
+        read(v, "notes/n05.md").is_none(),
+        "a held file was written back"
+    );
+    assert_eq!(paused_count(&server).await, 30);
+
+    // Restore: the files come back from the docs, with the remote edit.
+    let reply = post_deletes(&server, "restore").await;
+    assert_eq!(reply["files"], 30);
+    assert_eq!(md_files(v), 30);
+    assert!(read(v, "notes/n05.md")
+        .unwrap()
+        .contains("remote edit. # Note 5"));
+    assert_eq!(id_in(&read(v, "notes/n05.md").unwrap()), Some(some.clone()));
+    assert_eq!(paused_count(&server).await, 0);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    server.flush_vault().await;
+    remote.pump_for(Duration::from_millis(100)).await;
+    assert_eq!(deleted(&remote), 0);
+
+    // Again, and this time confirm.
+    std::fs::remove_dir_all(v.join("notes")).unwrap();
+    eventually("paused again", || {
+        server.vault().unwrap().paused.lock().unwrap().files.len() == 30
+    })
+    .await;
+    let reply = post_deletes(&server, "confirm").await;
+    assert_eq!(reply["files"], 30);
+    until(&mut remote, "deletes confirmed", |c| deleted(c) == 30).await;
+    assert!(!remote.entries()[&id_at(&remote, "fresh.md").unwrap()].deleted);
+    assert_eq!(paused_count(&server).await, 0);
+
+    // Nothing left to resolve.
+    assert_eq!(post_deletes(&server, "restore").await["files"], 0);
+    let (code, _) = http(
+        server.addr,
+        "POST",
+        "/api/vault/deletes",
+        Some(TOKEN),
+        Some("{\"action\": \"oops\"}"),
+    )
+    .await;
+    assert_eq!(code, 400);
+    let (code, _) = http(
+        server.addr,
+        "POST",
+        "/api/vault/deletes",
+        None,
+        Some("{\"action\": \"confirm\"}"),
+    )
+    .await;
+    assert_eq!(code, 401);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_removed_while_closed_pause_at_startup() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    write_notes(v, 30);
+    let server = start(vault_config(data.path(), v)).await;
+    server.flush_vault().await;
+    server.shutdown().await;
+
+    // A bad checkout while the app was closed removes 25 of 30 files.
+    for i in 0..25 {
+        std::fs::remove_file(v.join(format!("notes/n{i:02}.md"))).unwrap();
+    }
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    assert_eq!(paused_count(&server).await, 25);
+    assert_eq!(deleted(&remote), 0);
+    assert_eq!(md_files(v), 5, "held files must not be written back");
+
+    // Still held after another restart.
+    server.shutdown().await;
+    let server = start(vault_config(data.path(), v)).await;
+    remote.url = url(&server);
+    remote.connect().await.unwrap();
+    assert_eq!(paused_count(&server).await, 25);
+    assert_eq!(deleted(&remote), 0);
+
+    assert_eq!(post_deletes(&server, "confirm").await["files"], 25);
+    until(&mut remote, "deletes confirmed", |c| deleted(c) == 25).await;
+    assert_eq!(md_files(v), 5);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_delete_goes_through() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    write_notes(v, 10);
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    server.flush_vault().await;
+    for i in 0..3 {
+        std::fs::remove_file(v.join(format!("notes/n{i:02}.md"))).unwrap();
+    }
+    until(&mut remote, "three deletes", |c| deleted(c) == 3).await;
+    assert_eq!(paused_count(&server).await, 0);
+    server.shutdown().await;
+}

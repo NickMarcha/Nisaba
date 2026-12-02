@@ -6,7 +6,7 @@
 //! edits go through `Cmd::Update`, so the actor's rules (edits beat deletes,
 //! collisions, conflict copies) apply to them unchanged.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use nisaba_core::{Parsed, PropValue};
 
 use super::merge::{self, Ring};
 use super::paths::key;
-use super::{Options, Stats, Status};
+use super::{Options, Paused, Stats, Status};
 use crate::manifest::{self, Entries};
 use crate::protocol::{self, ServerMsg, MANIFEST_ID};
 use crate::storage::{Storage, VaultFile};
@@ -59,6 +59,13 @@ pub struct Bridge {
     pub writes: BTreeMap<String, Instant>,
     /// Docs whose file disappeared: delete them at this time unless the file comes back.
     pub deletes: BTreeMap<String, Instant>,
+    /// Docs whose file disappeared as part of a mass delete: held back until
+    /// confirmed or restored. The doc stays live and its file is not written.
+    pub paused: BTreeMap<String, OnDisk>,
+    /// When the bridge applied its recent deletes, for the guard's window.
+    pub recent_deletes: VecDeque<Instant>,
+    /// Docs whose write waits for the workspace to settle a path collision.
+    pub deferred: HashSet<String>,
     /// Entries in `dirty` and `writes` that are retries after an I/O error.
     /// A flush does not force them.
     pub retry_paths: HashSet<String>,
@@ -66,6 +73,7 @@ pub struct Bridge {
     unrecorded: HashMap<String, Option<VaultFile>>,
     storage: Storage,
     pub status: Status,
+    pub paused_view: Paused,
     pub stats: Arc<Stats>,
 }
 
@@ -98,6 +106,7 @@ impl Bridge {
         out: Outbox,
         storage: Storage,
         status: Status,
+        paused_view: Paused,
         stats: Arc<Stats>,
     ) -> Bridge {
         Bridge {
@@ -116,11 +125,15 @@ impl Bridge {
             dirty: BTreeMap::new(),
             writes: BTreeMap::new(),
             deletes: BTreeMap::new(),
+            paused: BTreeMap::new(),
+            recent_deletes: VecDeque::new(),
+            deferred: HashSet::new(),
             retry_paths: HashSet::new(),
             retry_writes: HashSet::new(),
             unrecorded: HashMap::new(),
             storage,
             status,
+            paused_view,
             stats,
         }
     }
@@ -241,8 +254,17 @@ impl Bridge {
                     self.refetch(&id);
                 }
             }
-            ServerMsg::Error { code, msg, id, .. } => {
-                self.outstanding = self.outstanding.saturating_sub(1);
+            ServerMsg::Error {
+                code,
+                msg,
+                id,
+                reference,
+            } => {
+                // Without `ref` it is not a reply: the workspace replaced a
+                // doc (taking its upstream's version) and asks for a refetch.
+                if reference.is_some() {
+                    self.outstanding = self.outstanding.saturating_sub(1);
+                }
                 tracing::warn!(code, msg, ?id, "vault: update refused");
                 if let Some(id) = id.filter(|_| code == protocol::code::CONFLICT_COPY) {
                     self.refetch(&id);
@@ -295,6 +317,8 @@ impl Bridge {
     // ---- bookkeeping -------------------------------------------------------
 
     pub fn set_disk(&mut self, id: &str, d: OnDisk) {
+        // The file is on disk again (written back, or put back by the user).
+        self.unpause(id);
         if let Some(old) = self.files.get(id) {
             if self.owners.get(&key(&old.path)).map(String::as_str) == Some(id) {
                 self.owners.remove(&key(&old.path));
@@ -321,6 +345,24 @@ impl Bridge {
         }
         self.rings.remove(id);
         self.deletes.remove(id);
+        self.unpause(id);
+    }
+
+    /// Hold back the delete of `id`, whose file is gone.
+    pub fn pause(&mut self, id: &str, f: OnDisk) {
+        self.deletes.remove(id);
+        self.writes.remove(id);
+        self.paused_view
+            .lock()
+            .unwrap()
+            .add(id, &f.path, crate::manifest::iso_now());
+        self.paused.insert(id.to_string(), f);
+    }
+
+    pub fn unpause(&mut self, id: &str) {
+        if self.paused.remove(id).is_some() {
+            self.paused_view.lock().unwrap().remove(id);
+        }
     }
 
     /// Save what changed in `files` since the last call, in one transaction.

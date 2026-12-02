@@ -10,6 +10,7 @@
 //! - [`vault`]: vault mode, the two-way file bridge
 //! - [`docmodel`]: doc layout and Markdown projection
 //! - [`http`]: routes, auth and the WebSocket connection loop
+//! - [`upstream`]: upstream sync, this server as a client of another one
 
 pub mod config;
 pub mod docmodel;
@@ -18,6 +19,7 @@ pub mod manifest;
 pub mod markdown;
 pub mod protocol;
 pub mod storage;
+pub mod upstream;
 pub mod vault;
 pub mod workspace;
 
@@ -33,6 +35,7 @@ pub struct RunningServer {
     pub addr: SocketAddr,
     workspaces: Vec<Arc<workspace::Handle>>,
     vault: Option<Arc<vault::Handle>>,
+    upstream: Option<Arc<upstream::Handle>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     serve: tokio::task::JoinHandle<()>,
 }
@@ -55,6 +58,7 @@ impl RunningServer {
             markdown_copy: config.vault_dir.is_none(),
             busy_timeout: config.busy_timeout,
             maintenance_every: config.maintenance_every,
+            upstream: config.upstream_url.is_some(),
         };
         let handle = Arc::new(
             tokio::task::spawn_blocking(move || workspace::start(settings))
@@ -72,6 +76,7 @@ impl RunningServer {
                     coalesce: Duration::from_millis(10),
                     write_debounce: config.markdown_debounce,
                     delete_grace: config.vault_delete_grace,
+                    delete_guard: config.vault_delete_guard,
                 };
                 let ws = handle.clone();
                 let started = tokio::task::spawn_blocking(move || vault::start(opts, ws))
@@ -88,6 +93,19 @@ impl RunningServer {
                 }
             }
         };
+        // After the vault's startup scan, whose changes are already marked
+        // for the upstream.
+        let upstream = match &config.upstream_url {
+            None => None,
+            Some(url) => {
+                let mut opts =
+                    upstream::Options::new(url, config.upstream_token.clone(), &config.workspace);
+                opts.backoff_min = config.upstream_backoff_min;
+                opts.backoff_max = config.upstream_backoff_max;
+                opts.max_message_bytes = config.max_message_bytes;
+                Some(Arc::new(upstream::start(opts, handle.clone())?))
+            }
+        };
         let mut map = HashMap::new();
         map.insert(handle.name.clone(), handle.clone());
         let app = http::router(
@@ -96,10 +114,14 @@ impl RunningServer {
             config.max_message_bytes,
             config.web_dir.as_deref(),
             vault.clone(),
+            upstream.clone(),
         );
         let listener = match tokio::net::TcpListener::bind(&config.addr).await {
             Ok(l) => l,
             Err(e) => {
+                if let Some(u) = &upstream {
+                    u.stop().await;
+                }
                 let h = handle.clone();
                 let v = vault.clone();
                 let _ = tokio::task::spawn_blocking(move || {
@@ -126,6 +148,7 @@ impl RunningServer {
             addr,
             workspaces: vec![handle],
             vault,
+            upstream,
             stop: Some(stop),
             serve,
         })
@@ -154,9 +177,17 @@ impl RunningServer {
         }
     }
 
-    /// Stop the vault bridge, then the workspaces (which closes every socket
-    /// and the database), then the listener.
+    /// The upstream link, when `upstream_url` is set.
+    pub fn upstream(&self) -> Option<&upstream::Handle> {
+        self.upstream.as_deref()
+    }
+
+    /// Stop the upstream link, the vault bridge, then the workspaces (which
+    /// closes every socket and the database), then the listener.
     pub async fn shutdown(mut self) {
+        if let Some(u) = self.upstream.take() {
+            u.stop().await;
+        }
         if let Some(v) = self.vault.take() {
             let _ = tokio::task::spawn_blocking(move || v.stop()).await;
         }
