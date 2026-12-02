@@ -1,0 +1,52 @@
+# Nisaba server for self-hosting. See docs/deployment.md.
+#
+#   cp .env.example .env                        # then set NISABA_TOKEN
+#   docker compose up -d                        # reachable on this machine only
+#   docker compose --profile tailscale up -d    # also on your tailnet, over HTTPS
+#   docker compose --profile cloudflare up -d   # also through a Cloudflare Tunnel
+#
+# Open the web client at the server address with the token after a #:
+#   https://nisaba.your-tailnet.ts.net/#token=<NISABA_TOKEN>
+
+name: nisaba
+
+services:
+  nisaba:
+    image: ${NISABA_IMAGE:-ghcr.io/nickmarcha/nisaba-server}:${NISABA_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      NISABA_TOKEN: ${NISABA_TOKEN:?Set NISABA_TOKEN in .env}
+    volumes:
+      # A named volume gets the right owner automatically. To use a host folder
+      # instead, set NISABA_DATA=/path and chown it to 10001:10001 first.
+      - ${NISABA_DATA:-nisaba-data}:/data
+    ports:
+      - "${NISABA_BIND:-127.0.0.1}:${NISABA_PORT:-8765}:8765"
+
+  tailscale:
+    profiles: [tailscale]
+    image: tailscale/tailscale:stable
+    hostname: ${TS_HOSTNAME:-nisaba}
+    restart: unless-stopped
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /config/serve.json
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - ./tailscale-serve.json:/config/serve.json:ro
+    depends_on: [nisaba]
+
+  cloudflared:
+    profiles: [cloudflare]
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    # In the Cloudflare dashboard, route the tunnel's public hostname to http://nisaba:8765
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on: [nisaba]
+
+volumes:
+  nisaba-data:
+  tailscale-state:

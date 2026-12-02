@@ -1,0 +1,139 @@
+name: Release
+
+# Push a tag like v0.1.0 to build and publish the desktop app:
+#   Windows: NSIS installer (self-updating), MSI, portable zip
+#   Linux:   AppImage (self-updating), .deb, .rpm, and the nisaba-bin AUR package
+# The server image is built by server-image.yml from the same tag.
+#
+# Secrets:
+#   TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD   updater signatures (required)
+#   AUR_SSH_PRIVATE_KEY                                             AUR publishing (optional; skipped if unset)
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      release-id: ${{ steps.release.outputs.id }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        name: Check the tag matches the app version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          app="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+          if [ "$tag" != "$app" ]; then
+            echo "::error::Tag v$tag does not match tauri.conf.json version $app. Run node scripts/set-version.mjs $tag first."
+            exit 1
+          fi
+          echo "version=$app" >> "$GITHUB_OUTPUT"
+      - id: release
+        name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "Nisaba $GITHUB_REF_NAME" --generate-notes
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name==\"$GITHUB_REF_NAME\") | .id")"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04 keeps the AppImage and .deb compatible with older glibc.
+          - platform: ubuntu-22.04
+          - platform: windows-latest
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+      - run: npm ci
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: apps/desktop
+          releaseId: ${{ needs.create-release.outputs.release-id }}
+          uploadUpdaterJson: true
+          updaterJsonPreferNsis: true
+      - name: Portable Windows zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+        run: |
+          $dir = "portable/Nisaba"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item apps/desktop/src-tauri/target/release/nisaba-desktop.exe "$dir/Nisaba.exe"
+          # The marker tells the app not to self-update (see updater_supported in lib.rs).
+          Set-Content "$dir/.portable" "Portable build. Download new versions from GitHub Releases."
+          $zip = "Nisaba_${env:VERSION}_x64_portable.zip"
+          Compress-Archive -Path "$dir/*" -DestinationPath $zip
+          gh release upload $env:GITHUB_REF_NAME $zip --clobber
+
+  publish:
+    needs: [create-release, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+  aur:
+    needs: [create-release, publish]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.create-release.outputs.version }}
+      HAS_AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v7
+        if: env.HAS_AUR_KEY == 'true'
+      - name: Render PKGBUILD
+        if: env.HAS_AUR_KEY == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deb="Nisaba_${VERSION}_amd64.deb"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "$deb"
+          sha="$(sha256sum "$deb" | cut -d' ' -f1)"
+          sed -e "s/@VERSION@/$VERSION/" -e "s/@SHA256@/$sha/" packaging/aur/PKGBUILD.in > PKGBUILD
+          cat PKGBUILD
+      - uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        if: env.HAS_AUR_KEY == 'true'
+        with:
+          pkgname: nisaba-bin
+          pkgbuild: ./PKGBUILD
+          commit_username: NickMarcha
+          commit_email: NickMarcha@users.noreply.github.com
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: Update to ${{ needs.create-release.outputs.version }}
+          ssh_keyscan_types: rsa,ecdsa,ed25519
+      - name: AUR skipped
+        if: env.HAS_AUR_KEY != 'true'
+        run: echo "::notice::AUR_SSH_PRIVATE_KEY is not set, so the AUR package was not updated."

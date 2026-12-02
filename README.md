@@ -70,6 +70,7 @@ nisaba/
 - [Roadmap](docs/roadmap.md) — MVP scope, future work
 - [Supported Workflows](docs/supported-workflows/README.md) — Target workflows extracted from real use cases
 - [Testing Multi-View Workflow](docs/testing-multi-view-workflow.md) — How to test table, kanban, calendar views
+- [Deployment and releases](docs/deployment.md) — Docker, Tailscale, Cloudflare, release workflow, AUR
 - [Desktop troubleshooting](docs/desktop-troubleshooting.md) — Port 1420, WebView2, dev tips
 
 ## License

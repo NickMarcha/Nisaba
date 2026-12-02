@@ -1,0 +1,38 @@
+# HomeServer deployment, managed by Komodo. See docs/deployment.md.
+#
+# Komodo clones this repo to /media/BigStorageDisk/stacks/nisaba and deploys this file.
+# It pulls the image that CI builds; nothing is compiled on the host.
+#
+# Secrets live outside the clone:
+#   /media/BigStorageDisk/nisaba/.env              NISABA_TOKEN=...
+#   /media/BigStorageDisk/nisaba/cloudflared.env   TUNNEL_TOKEN=...   (only if the tunnel is enabled)
+# Data lives on the NVMe, owned by the container user (uid 10001):
+#   /home/nick/services/nisaba/data
+#
+# Tailnet access (run once on the host):
+#   tailscale serve --bg --https=4410 http://127.0.0.1:4410
+#   -> https://homeserver.tail08dfa.ts.net:4410/#token=<NISABA_TOKEN>
+
+name: nisaba
+
+services:
+  nisaba:
+    # edge = latest push to main. Switch to :latest to follow releases only.
+    image: ghcr.io/nickmarcha/nisaba-server:edge
+    container_name: nisaba
+    restart: unless-stopped
+    env_file: /media/BigStorageDisk/nisaba/.env
+    volumes:
+      - /home/nick/services/nisaba/data:/data
+    ports:
+      - "127.0.0.1:4410:8765"
+
+  # Public access through a Cloudflare Tunnel. Uncomment once cloudflared.env exists,
+  # and route the tunnel's public hostname to http://nisaba:8765 in the dashboard.
+  # cloudflared:
+  #   image: cloudflare/cloudflared:latest
+  #   container_name: nisaba-cloudflared
+  #   restart: unless-stopped
+  #   command: tunnel --no-autoupdate run
+  #   env_file: /media/BigStorageDisk/nisaba/cloudflared.env
+  #   depends_on: [nisaba]

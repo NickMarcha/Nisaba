@@ -18,6 +18,8 @@
     "@nisaba/logger": "*",
     "@nisaba/ui": "*",
     "@tauri-apps/api": "^2.0.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "codemirror": "^6.0.1",
     "marked": "^15.0.0",
     "svelte": "^5.0.0",
