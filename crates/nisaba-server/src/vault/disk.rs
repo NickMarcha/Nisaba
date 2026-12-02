@@ -67,6 +67,13 @@ fn retry<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     op()
 }
 
+/// How long ago the file was last modified. None when that cannot be told,
+/// or the time is in the future (a clock that differs, on a network drive).
+pub fn age(root: &Path, rel: &str) -> Option<Duration> {
+    let modified = std::fs::metadata(abs(root, rel)).ok()?.modified().ok()?;
+    std::time::SystemTime::now().duration_since(modified).ok()
+}
+
 /// Read a file as text. Ok(None) when it does not exist.
 pub fn read(root: &Path, rel: &str) -> io::Result<Option<String>> {
     match retry(|| std::fs::read(abs(root, rel))) {

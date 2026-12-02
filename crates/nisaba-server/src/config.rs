@@ -34,6 +34,9 @@ pub struct Config {
     pub vault_watch_debounce: Duration,
     /// Wait this long after a vault file disappears before deleting its doc.
     pub vault_delete_grace: Duration,
+    /// Import a vault file only once it has not changed for this long, so a
+    /// file another program is still writing is not read half-written.
+    pub vault_settle: Duration,
     /// When files deleted on disk count as a mass delete, which is held back.
     pub vault_delete_guard: crate::vault::guard::Limits,
     /// Upstream sync: replicate the workspace to this server's `/sync`
@@ -65,6 +68,7 @@ impl Default for Config {
             vault_dir: None,
             vault_watch_debounce: Duration::from_millis(100),
             vault_delete_grace: Duration::from_millis(500),
+            vault_settle: Duration::from_millis(100),
             vault_delete_guard: crate::vault::guard::Limits::default(),
             upstream_url: None,
             upstream_token: None,
@@ -146,6 +150,7 @@ impl Config {
             vault_dir: var("NISABA_VAULT_DIR").map(PathBuf::from),
             vault_watch_debounce: d.vault_watch_debounce,
             vault_delete_grace: d.vault_delete_grace,
+            vault_settle: d.vault_settle,
             vault_delete_guard: crate::vault::guard::Limits {
                 files: num(
                     "NISABA_VAULT_DELETE_GUARD_FILES",

@@ -76,6 +76,7 @@ impl RunningServer {
                     coalesce: Duration::from_millis(10),
                     write_debounce: config.markdown_debounce,
                     delete_grace: config.vault_delete_grace,
+                    settle: config.vault_settle,
                     delete_guard: config.vault_delete_guard,
                 };
                 let ws = handle.clone();

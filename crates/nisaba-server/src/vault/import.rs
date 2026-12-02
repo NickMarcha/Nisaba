@@ -62,7 +62,10 @@ impl Bridge {
         let due: Vec<String> = self
             .dirty
             .iter()
-            .filter(|(p, t)| **t <= now || force && !self.retry_paths.contains(*p))
+            .filter(|(p, t)| {
+                **t <= now
+                    || force && !self.retry_paths.contains(*p) && !self.settling.contains_key(*p)
+            })
             .map(|(p, _)| p.clone())
             .collect();
         for rel in due {
@@ -80,7 +83,10 @@ impl Bridge {
         }
         let raw = match disk::read(self.root(), &rel) {
             Ok(Some(raw)) => raw,
-            Ok(None) => return self.file_gone(&rel),
+            Ok(None) => {
+                self.settling.remove(&rel);
+                return self.file_gone(&rel);
+            }
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::InvalidData {
                     // Still locked after the retries: try again in a second.
@@ -91,7 +97,58 @@ impl Bridge {
                 return self.set_status(&rel, format!("could not read the file: {e}"));
             }
         };
+        if self.still_changing(&rel, &raw) {
+            return;
+        }
+        self.settling.remove(&rel);
         self.apply_file(&rel, &raw);
+    }
+
+    /// True, and the path is looked at again later, when the file was
+    /// modified too recently to be sure the writer is done. A program that
+    /// writes in place truncates the file and then writes it; read in
+    /// between, it is empty or cut short, and importing that would delete
+    /// what the rest of the file holds. A known file that has lost its id
+    /// (empty, or cut inside the frontmatter) waits ten times as long. A
+    /// file that keeps changing is imported as it is after a while.
+    fn still_changing(&mut self, rel: &str, raw: &str) -> bool {
+        let owner = self.owners.get(&key(rel)).cloned();
+        if let Some(f) = owner.as_ref().and_then(|id| self.files.get(id)) {
+            if f.path == rel && f.hash == disk::hash(raw) {
+                return false; // the bridge's own write, or no change
+            }
+        }
+        let lost_id = owner.is_some() && {
+            let p = nisaba_core::parse(raw);
+            p.error.is_none() && file_id(&p).is_none()
+        };
+        let need = if lost_id {
+            self.opts.settle * 10
+        } else {
+            self.opts.settle
+        };
+        let Some(age) = disk::age(self.root(), rel) else {
+            return false;
+        };
+        if need.is_zero() || age >= need {
+            return false;
+        }
+        let first = *self
+            .settling
+            .entry(rel.to_string())
+            .or_insert_with(Instant::now);
+        if first.elapsed() > need * 4 + Duration::from_secs(2) {
+            return false;
+        }
+        self.dirty
+            .insert(rel.to_string(), Instant::now() + (need - age));
+        self.stats.reads_put_off.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            path = rel,
+            ?age,
+            "vault: file still changing; reading it later"
+        );
+        true
     }
 
     /// A file's content, read from `rel`: import, create, rename or copy.
@@ -236,7 +293,7 @@ impl Bridge {
         self.rings
             .entry(id.to_string())
             .or_default()
-            .push(done.frontiers.clone(), raw);
+            .push_import(done.frontiers.clone(), raw);
         self.set_disk(
             id,
             OnDisk {

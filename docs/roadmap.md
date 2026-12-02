@@ -24,7 +24,7 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
    - the vault manifest
    - the versioned sync protocol with sequence numbers
    - token auth
-3. ~~Desktop file bridge~~ Done: vault mode in `crates/nisaba-server` (`NISABA_VAULT_DIR`). `.md` files in `.nisaba/` (schemas, views) sync as records; other files there are ignored. A guard holds back mass deletes until confirmed or restored. Open: macOS testing.
+3. ~~Desktop file bridge~~ Done: vault mode in `crates/nisaba-server` (`NISABA_VAULT_DIR`). `.md` files in `.nisaba/` (schemas, views) sync as records; other files there are ignored. A guard holds back mass deletes until confirmed or restored. Open: macOS testing. A file read while another program is still writing it is put off until it settles (100 ms, 1 s if the id is missing); if a writer pauses longer than that and the file is read empty, typing that writer never saw can be lost.
 3b. ~~Upstream sync~~ Done: with `NISABA_UPSTREAM_URL` the local server replicates its workspace to a remote server as a client, so the desktop works offline and syncs when online. The remote settles path collisions and duplicate creations; the local server takes its decisions. Follow-ups:
    - a UI for held-back deletes and for the upstream status
    - per-user tokens upstream, so history shows who made a change rather than `upstream`

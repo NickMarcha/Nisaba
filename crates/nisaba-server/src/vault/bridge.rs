@@ -66,6 +66,9 @@ pub struct Bridge {
     pub recent_deletes: VecDeque<Instant>,
     /// Docs whose write waits for the workspace to settle a path collision.
     pub deferred: HashSet<String>,
+    /// Paths whose read was put off because the file was still changing,
+    /// with when that first happened.
+    pub settling: HashMap<String, Instant>,
     /// Entries in `dirty` and `writes` that are retries after an I/O error.
     /// A flush does not force them.
     pub retry_paths: HashSet<String>,
@@ -130,6 +133,7 @@ impl Bridge {
             deferred: HashSet::new(),
             retry_paths: HashSet::new(),
             retry_writes: HashSet::new(),
+            settling: HashMap::new(),
             unrecorded: HashMap::new(),
             storage,
             status,
@@ -413,6 +417,25 @@ impl Bridge {
         .into_iter()
         .flatten()
         .min()
+    }
+
+    /// How long a flush waits before the next round: none while something
+    /// can be forced, else until the first file that is still settling is due.
+    pub fn forced_wait(&self) -> Duration {
+        let forceable = self
+            .dirty
+            .keys()
+            .any(|p| !self.retry_paths.contains(p) && !self.settling.contains_key(p))
+            || self.writes.keys().any(|id| !self.retry_writes.contains(id));
+        if forceable {
+            return Duration::ZERO;
+        }
+        self.dirty
+            .iter()
+            .filter(|(p, _)| self.settling.contains_key(*p))
+            .map(|(_, t)| t.saturating_duration_since(Instant::now()))
+            .min()
+            .unwrap_or(Duration::ZERO)
     }
 
     /// True when nothing but retries is waiting: for flushes.

@@ -19,6 +19,9 @@ pub const ORIGIN: &str = "vault";
 struct Version {
     frontiers: Frontiers,
     lines: Vec<String>,
+    /// For a version read from disk (not written by the bridge): the file
+    /// as read, to tell a read that was cut short.
+    read: Option<String>,
 }
 
 fn lines(content: &str) -> Vec<String> {
@@ -52,13 +55,27 @@ fn score(version: &[String], content: &[String]) -> usize {
 pub struct Ring(VecDeque<Version>);
 
 impl Ring {
+    /// A version the bridge wrote.
     pub fn push(&mut self, frontiers: Frontiers, content: &str) {
-        if self.0.back().is_some_and(|v| v.frontiers == frontiers) {
+        self.add(frontiers, content, None);
+    }
+
+    /// A version the bridge read from disk and imported.
+    pub fn push_import(&mut self, frontiers: Frontiers, raw: &str) {
+        self.add(frontiers, raw, Some(raw.to_string()));
+    }
+
+    fn add(&mut self, frontiers: Frontiers, content: &str, read: Option<String>) {
+        if let Some(v) = self.0.back_mut().filter(|v| v.frontiers == frontiers) {
+            if read.is_some() {
+                v.read = read;
+            }
             return;
         }
         self.0.push_back(Version {
             frontiers,
             lines: lines(content),
+            read,
         });
         if self.0.len() > RING_LEN {
             self.0.pop_front();
@@ -74,7 +91,26 @@ impl Ring {
     /// picked only when it matches strictly better than every version that
     /// was, or when there is none. That covers a crash between writing a
     /// file and recording the write.
+    ///
+    /// One exception comes first: when the newest version read from disk
+    /// (the bridge may have written since) is the start of the new file, that read caught the file
+    /// half-written (a program writing in place truncates, then writes). The
+    /// import of the short read removed the rest of the file; applying the
+    /// new file on top of it puts the rest back. Any other base would leave
+    /// those lines deleted, since the new file does not change them.
     pub fn likely_base(&self, content: &str, latest: (&Frontiers, &str)) -> Frontiers {
+        // The newest read, past the bridge's own writes since (it writes the
+        // short read back in the normalised layout).
+        if let Some((v, read)) = self
+            .0
+            .iter()
+            .rev()
+            .find_map(|v| v.read.as_ref().map(|r| (v, r)))
+        {
+            if read.len() < content.len() && content.starts_with(read.as_str()) {
+                return v.frontiers.clone();
+            }
+        }
         let new = lines(content);
         let mut best: Option<(usize, &Frontiers)> = None;
         for v in self.0.iter().rev() {
@@ -219,6 +255,38 @@ mod tests {
         a.import(&b.export(ExportMode::all_updates()).unwrap())
             .unwrap();
         assert_eq!(a.get_text("body").to_string(), "hello\n");
+    }
+
+    /// A read that caught a file half-written was imported; the full file
+    /// that follows must bring back every line the short read removed.
+    #[test]
+    fn full_file_after_a_short_read_restores_the_rest() {
+        let md = "# Notes
+
+line a
+line b
+line c
+";
+        let p = parsed(md);
+        let doc = seed("m", &p.props, &p.body, md);
+        let mut ring = Ring::default();
+        ring.push(doc.oplog_frontiers(), &docmodel::project(&doc));
+        let full = "# Notes
+
+line a
+line b, edited
+line c
+line d
+";
+        let short = &full[..full.find("line b").unwrap() + 3];
+        for raw in [short, full] {
+            let latest = docmodel::project(&doc);
+            let base = ring.likely_base(raw, (&doc.oplog_frontiers(), &latest));
+            let q = parsed(raw);
+            let done = import(&doc, &base, &q.props, &q.body, "external edit");
+            ring.push_import(done.frontiers, raw);
+        }
+        assert_eq!(doc.get_text("body").to_string(), full);
     }
 
     #[test]

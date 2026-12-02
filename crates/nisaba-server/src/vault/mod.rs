@@ -56,6 +56,11 @@ pub struct Options {
     pub delete_grace: Duration,
     /// When disk deletes count as a mass delete and are held back.
     pub delete_guard: guard::Limits,
+    /// Import a file only once it has not been modified for this long. A
+    /// program that writes in place truncates the file first; read in
+    /// between, it looks emptied or cut short. A known file that has lost its
+    /// id (empty, or cut inside the frontmatter) waits ten times as long.
+    pub settle: Duration,
 }
 
 /// Counters for tests and logs.
@@ -68,6 +73,8 @@ pub struct Stats {
     /// External edits that changed a doc.
     pub imports: AtomicU64,
     pub files_written: AtomicU64,
+    /// Reads put off because the file had just been modified.
+    pub reads_put_off: AtomicU64,
 }
 
 impl Stats {
@@ -79,6 +86,9 @@ impl Stats {
     }
     pub fn written(&self) -> u64 {
         self.files_written.load(Ordering::Relaxed)
+    }
+    pub fn put_off(&self) -> u64 {
+        self.reads_put_off.load(Ordering::Relaxed)
     }
 }
 
@@ -362,7 +372,7 @@ fn run(mut b: Bridge, rx: mpsc::Receiver<Ev>, mut flushes: Vec<mpsc::Sender<()>>
         let wait = if force && b.outstanding > 0 {
             Duration::from_secs(5) // waiting for acks
         } else if force {
-            Duration::ZERO
+            b.forced_wait()
         } else {
             b.next_due()
                 .map(|t| t.saturating_duration_since(Instant::now()))

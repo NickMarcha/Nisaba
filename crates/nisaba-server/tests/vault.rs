@@ -1057,3 +1057,141 @@ async fn a_small_delete_goes_through() {
     assert_eq!(paused_count(&server).await, 0);
     server.shutdown().await;
 }
+
+// ---- non-atomic writers -------------------------------------------------------
+
+/// An editor or agent that writes in place truncates the file first, then
+/// writes it. A read in between sees an empty file or the first part of it.
+/// The agent here read the file before the browser typed at the top, so its
+/// write does not have the typing; the merge must keep both.
+///
+/// With `settle` set, the bridge must put the half-written read off and
+/// import only the full file. With `settle` zero it imports the half-written
+/// read, and the full file that follows must bring back what it removed.
+async fn partial_read_then_full_write(
+    settle: Duration,
+    partial: impl Fn(&str) -> String,
+    keeps_typing: bool,
+) {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    let cfg = nisaba_server::Config {
+        vault_settle: settle,
+        ..vault_config(data.path(), v)
+    };
+    let server = start(cfg).await;
+    let mut remote = Client::new("browser", &url(&server));
+    remote.connect().await.unwrap();
+    let md = "---\nid: p1\ntype: note\n---\n# Meeting notes\n\nLine one.\nLine two.\nLine three.\n";
+    remote.create("p1", "note.md", md).await;
+    eventually("note.md written", || {
+        read(v, "note.md").as_deref() == Some(md)
+    })
+    .await;
+    server.flush_vault().await;
+
+    // The agent reads the file; the browser types at the top meanwhile.
+    let agent_read = read(v, "note.md").unwrap();
+    remote.type_at("p1", 0, "TYPED ").await;
+    eventually("typing on disk", || {
+        read(v, "note.md").is_some_and(|s| s.contains("TYPED "))
+    })
+    .await;
+    server.flush_vault().await;
+
+    // The agent writes its version; the bridge reads it half-written.
+    let full = format!(
+        "{}Agent line.\n",
+        agent_read.replace("Line two.", "Line two, edited.")
+    )
+    .replace('\n', "\r\n");
+    let stats = &server.vault().unwrap().stats;
+    let status = &server.vault().unwrap().status;
+    let seen = || {
+        stats.put_off()
+            + stats.imports.load(std::sync::atomic::Ordering::Relaxed)
+            + status.lock().unwrap().len() as u64
+    };
+    let (seen0, put_off0) = (seen(), stats.put_off());
+    write(v, "note.md", &partial(&full));
+    eventually("the bridge read the half-written file", || seen() > seen0).await;
+    if settle.is_zero() {
+        // Imported; let the bridge write it back, as it would.
+        server.flush_vault().await;
+    } else {
+        // Put off. No flush here: a flush waits until the file settles.
+        assert!(
+            stats.put_off() > put_off0,
+            "the half-written read was imported"
+        );
+    }
+    write(v, "note.md", &full);
+    server.flush_vault().await;
+
+    until(&mut remote, "the agent's edit", |c| {
+        c.text("p1").contains("Agent line.")
+    })
+    .await;
+    let body = "# Meeting notes\n\nLine one.\nLine two, edited.\nLine three.\nAgent line.\n";
+    let want = if keeps_typing {
+        format!("TYPED {body}")
+    } else {
+        body.to_string()
+    };
+    assert_eq!(remote.text("p1"), want);
+    converge(
+        &mut [&mut remote],
+        &[Endpoint {
+            name: "server".into(),
+            url: url(&server),
+            server: Some(&server),
+            vault: Some(v.to_path_buf()),
+            markdown: None,
+        }],
+    )
+    .await;
+    server.shutdown().await;
+}
+
+fn empty(_: &str) -> String {
+    String::new()
+}
+
+fn cut_mid_line(full: &str) -> String {
+    full[..full.find("Line one").unwrap() + 4].to_string()
+}
+
+fn cut_in_frontmatter(full: &str) -> String {
+    full[..full.find("type:").unwrap()].to_string()
+}
+
+const SETTLE: Duration = Duration::from_millis(500);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_read_of_a_file_being_written_is_put_off() {
+    partial_read_then_full_write(SETTLE, empty, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn half_written_read_is_put_off() {
+    partial_read_then_full_write(SETTLE, cut_mid_line, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_cut_in_the_frontmatter_is_put_off() {
+    partial_read_then_full_write(SETTLE, cut_in_frontmatter, true).await;
+}
+
+/// The writer paused longer than the settle time, so the bridge imported the
+/// half-written file. The full file brings every line back.
+#[tokio::test(flavor = "multi_thread")]
+async fn half_written_read_that_was_imported_is_repaired_by_the_full_file() {
+    partial_read_then_full_write(Duration::ZERO, cut_mid_line, true).await;
+}
+
+/// Same, with the file read empty. The full file is all there; the typing
+/// the agent never saw is lost, since the empty read removed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_read_that_was_imported_is_repaired_by_the_full_file() {
+    partial_read_then_full_write(Duration::ZERO, empty, false).await;
+}
