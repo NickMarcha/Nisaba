@@ -99,6 +99,11 @@ export interface OpenResult {
   storage: Storage;
   /** Why OPFS was not used, when it was not. */
   reason: string | null;
+  /**
+   * The same as a value: `missing` when the engine has no OPFS (WebKitGTK),
+   * `failed` when it could not be opened, `taken` when another tab holds it.
+   */
+  fallback: 'missing' | 'failed' | 'taken' | null;
   /** True when the stored index was missing or from another schema version. */
   rebuilt: boolean;
   sqlite: string;

@@ -131,18 +131,23 @@ async function open(arg: Requests['open'][0]): Promise<OpenResult> {
   sqlite3 = s;
   sql = core.indexSql() as Statements;
   let reason: string | null = null;
+  let fallback: OpenResult['fallback'] = null;
   let rebuilt = false;
   if (arg.persist) {
-    if (typeof navigator.storage?.getDirectory !== 'function') reason = 'This browser has no origin private file system.';
-    else {
+    if (typeof navigator.storage?.getDirectory !== 'function') {
+      reason = 'This browser has no origin private file system.';
+      fallback = 'missing';
+    } else {
       try {
         pool = await installPool(arg.name);
       } catch (e) {
         reason = `The origin private file system could not be opened: ${e instanceof Error ? e.message : String(e)}`;
+        fallback = 'failed';
       }
     }
   } else {
     reason = 'Another tab holds the stored index.';
+    fallback = 'taken';
   }
   if (pool) {
     try {
@@ -180,7 +185,7 @@ async function open(arg: Requests['open'][0]): Promise<OpenResult> {
   // OPFS with them and 6 ms without. A crash during a commit can leave a
   // damaged file; the quick_check above finds that on the next start.
   db.exec('PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY;');
-  return { storage: pool ? 'opfs' : 'memory', reason: pool ? null : reason, rebuilt, sqlite: sqlite3.version.libVersion };
+  return { storage: pool ? 'opfs' : 'memory', reason: pool ? null : reason, fallback: pool ? null : fallback, rebuilt, sqlite: sqlite3.version.libVersion };
 }
 
 function pathOf(id: string): string | null {

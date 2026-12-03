@@ -29,6 +29,11 @@ url = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# Only to set the GTK program name before the window opens (see lib.rs).
+# Same version as Tauri's GTK uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+glib = "0.18"
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 tokio-tungstenite = "0.28"

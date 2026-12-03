@@ -1,0 +1,23 @@
+/*
+ * Nisaba has one theme, dark. `color-scheme` tells the engine to draw its
+ * own controls (select popups, date pickers, checkboxes, scrollbars) dark
+ * as well. Without it WebKitGTK draws them light, with the page's light text
+ * on top. A light theme would set `color-scheme: light` and its own values
+ * for these variables, on the same element.
+ */
+:root {
+  color-scheme: dark;
+  --control: #1a1a1a;
+  --text: #e2e8f0;
+  --scrollbar: #3a3a3a;
+  scrollbar-color: var(--scrollbar) transparent;
+}
+
+/* Explicit colours, so a popup the engine draws itself is readable even
+   where it ignores color-scheme. Components may restyle the closed select. */
+select,
+option,
+optgroup {
+  color: var(--text);
+  background-color: var(--control);
+}

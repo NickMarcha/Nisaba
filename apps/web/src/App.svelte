@@ -100,7 +100,11 @@
   const viewEntry = $derived(viewId ? (live.views.find((v) => v.id === viewId) ?? null) : null);
   const indexNote = $derived.by(() => {
     if (live.state === 'failed') return `Search and views are not available: ${session.indexer.error ?? 'the index did not start'}`;
-    if (!readOnly && live.info?.storage === 'memory') return 'The search index is kept in memory in this browser and is rebuilt on each visit.';
+    const info = live.info;
+    if (!readOnly && info?.storage === 'memory') {
+      const why = info.fallback === 'missing' ? `this ${app ? 'webview' : 'browser'} has no OPFS` : 'OPFS could not be opened';
+      return `Search index in memory: ${why}, so it is rebuilt at each ${app ? 'launch' : 'visit'}.`;
+    }
     return null;
   });
 
@@ -276,7 +280,7 @@
     {/if}
     <footer>
       <div class="status" data-testid="status" data-status={status}>{statusText}</div>
-      {#if indexNote}<div class="index-note" data-testid="index-note">{indexNote}</div>{/if}
+      {#if indexNote}<div class="index-note" data-testid="index-note" title={live.info?.reason ?? ''}>{indexNote}</div>{/if}
       <label class="name">
         <span>Your name</span>
         <input bind:value={nameInput} onchange={() => setName(nameInput)} title="Shown next to your cursor. Applies after a reload." />

@@ -1,6 +1,7 @@
 import initLoro from 'loro-crdt/web';
 import { mount, unmount } from 'svelte';
 import { setComponent, setLogLevel, createLogger } from './lib/logger.ts';
+import './theme.css';
 import App from './App.svelte';
 import DesktopStart from './components/DesktopStart.svelte';
 import { captureTokenFromLocation, serverSettings, type ServerSettings } from './settings.ts';

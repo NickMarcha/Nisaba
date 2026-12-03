@@ -32,6 +32,24 @@ Deleting a `vaults/<key>/` folder while the app is closed loses that vault's his
 2. **Another copy is running.** Only one copy runs at a time; a second launch brings the first window forward. Check the taskbar and Task Manager for `nisaba-desktop.exe` or `Nisaba.exe`.
 3. **Check the log** (`nisaba.log`, above) for the error.
 
+## Grey window on Linux
+
+With NVIDIA's proprietary driver, WebKitGTK's DMA-BUF renderer can fail inside the AppImage, which carries its own copies of some libraries. The window stays grey and the terminal shows `Failed to create GBM buffer of size 1200x800: Invalid argument`. The AppImage turns that renderer off by itself (it sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` unless you have set the variable). The `.deb`, `.rpm` and AUR packages leave it on, since they work with the system's libraries. If one of them shows a grey window too, start it with the variable set:
+
+```bash
+WEBKIT_DISABLE_DMABUF_RENDERER=1 nisaba-desktop
+```
+
+To make that permanent, copy `/usr/share/applications/Nisaba.desktop` to `~/.local/share/applications/` and change its `Exec=` line to `Exec=env WEBKIT_DISABLE_DMABUF_RENDERER=1 nisaba-desktop`. To try the AppImage with the renderer on, start it with `WEBKIT_DISABLE_DMABUF_RENDERER=0`.
+
+## Generic icon in the taskbar on Linux
+
+The window's Wayland app id and X11 class are `Nisaba`, the name of the installed `Nisaba.desktop`, which has `StartupWMClass=Nisaba`. A window shown with a generic icon means no desktop file of that name is installed: the binary was started straight from a build folder, or the AppImage was not integrated. Installing the `.deb`, `.rpm` or AUR package fixes it. Version 0.1.2 and earlier used `nisaba-desktop` as the app id, which matched no desktop file.
+
+## Search index in memory
+
+The sidebar says "Search index in memory" when the index could not be stored in the webview's origin private file system (OPFS). WebKitGTK, the Linux webview, has none, so on Linux the index is built again at each launch: search and views work, but start a little later on a large vault. Hovering over the line shows the full reason.
+
 ## "The folder cannot be found"
 
 The last vault is on a drive that is not connected, or was moved or renamed. Connect the drive and choose Try again, or choose another folder. The app never creates a missing vault folder, and a vault folder that disappears while the app runs (an unplugged drive) deletes nothing: the app shows a notice and writes your changes when the folder is back.
@@ -45,6 +63,8 @@ npm run test:desktop                    # web end-to-end tests against that serv
 ```
 
 `npm run dev:desktop` needs port 5173 free (`strictPort` in `apps/web/vite.config.ts`); stop any other `npm run dev:web` first.
+
+On Arch and CachyOS, `npm run build:desktop` stops while making the AppImage: the `strip` that linuxdeploy carries is too old for the system's libraries (`unknown type [0x13] section .relr.dyn`). Skip stripping with `NO_STRIP=true npm run build:desktop`. The release builds on Ubuntu 22.04 are not affected.
 
 On Windows, `apps/desktop/tests/smoke-windows.mjs` drives the real window. It copies the built exe into a temp folder as a portable copy, so it does not touch your settings, starts it with WebView2's DevTools port open and drives it with `playwright-core`:
 

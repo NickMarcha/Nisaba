@@ -67,6 +67,8 @@ npm run dev:desktop # Desktop app: the web client's dev server in a Tauri window
 npm run build:desktop # Desktop installers (needs TAURI_SIGNING_PRIVATE_KEY for the updater files)
 ```
 
+On Arch-based systems the AppImage step fails in linuxdeploy's `strip`; build with `NO_STRIP=true npm run build:desktop` (see [desktop troubleshooting](docs/desktop-troubleshooting.md#development)).
+
 To try the web client on a folder of notes, run the server in vault mode, then open http://localhost:5173/#token=dev:
 
 ```bash

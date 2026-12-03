@@ -33,7 +33,15 @@
     "license": "AGPL-3.0",
     "createUpdaterArtifacts": true,
     "publisher": "Nisaba",
-    "homepage": "https://github.com/NickMarcha/Nisaba"
+    "homepage": "https://github.com/NickMarcha/Nisaba",
+    "linux": {
+      "deb": {
+        "desktopTemplate": "linux/main.desktop"
+      },
+      "rpm": {
+        "desktopTemplate": "linux/main.desktop"
+      }
+    }
   },
   "plugins": {
     "updater": {

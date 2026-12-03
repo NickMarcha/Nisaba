@@ -15,7 +15,7 @@
 //   V  vault: browser edit -> .md on disk, disk edit -> browser, properties both ways
 //   D  create, rename and delete from the UI
 //   I  offline index: search, backlinks, updates from the browser and from disk
-//   W  schemas and views: properties form, table, kanban, calendar, saved view files, offline
+//   W  schemas and views: properties form, table, kanban, calendar, saved view files, offline, dark native controls
 //   T  one writing tab per browser
 //   S  settings: vault status, held-back mass deletes restored and confirmed from the UI
 //   P  2,000-row table: first sync, index build, render time
@@ -652,6 +652,20 @@ try {
         return JSON.stringify(p.filter) === '{"all":["type == topic"]}' && p.nisaba_view === 1 && p.name === 'Pipeline' && JSON.stringify(ids) === JSON.stringify([WHY, OBS].sort());
       }, 10_000);
       check('W2', 'New view from the UI is a file in .nisaba/views/; a filter and a name added in the UI are written to it and applied', created !== false && filtered !== false, `${viewFile}: ${JSON.stringify(diskProps(viewFile))}`);
+
+      // Native controls follow the dark theme (WebKitGTK drew light popups with light text).
+      const theme = await p1.evaluate(() => {
+        const root = getComputedStyle(document.documentElement);
+        const sel = document.querySelector('[data-testid=filter-op]')!;
+        const opt = getComputedStyle(sel.querySelector('option')!);
+        return { scheme: root.colorScheme, text: root.getPropertyValue('--text').trim(), select: getComputedStyle(sel).colorScheme, optColor: opt.color, optBg: opt.backgroundColor };
+      });
+      check(
+        'W2b',
+        'The page asks for dark native controls (color-scheme on :root), and options have the theme colours',
+        theme.scheme === 'dark' && theme.select === 'dark' && theme.text === '#e2e8f0' && theme.optColor === 'rgb(226, 232, 240)' && theme.optBg === 'rgb(26, 26, 26)',
+        JSON.stringify(theme),
+      );
 
       // Disk to UI: columns and sort written in the file show up in the table.
       fs.writeFileSync(fileAt(viewFile), readIfExists(fileAt(viewFile))!.replace('type: view\n', 'columns: [file.name, status, priority, release_date]\nsort: [priority desc]\ntype: view\n'));

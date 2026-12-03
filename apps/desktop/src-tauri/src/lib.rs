@@ -69,7 +69,34 @@ fn init_logging(dir: &std::path::Path) {
     };
 }
 
+/// The name of the app's `.desktop` file, `Nisaba.desktop`, which the
+/// bundler names after `productName`. The window's Wayland app id and X11
+/// class are set to it so the desktop shows the app's icon and name.
+#[cfg(target_os = "linux")]
+const DESKTOP_FILE_ID: &str = "Nisaba";
+
+/// Settings that must be in place before GTK and WebKitGTK start.
+#[cfg(target_os = "linux")]
+fn prepare_linux() {
+    // Inside the AppImage, WebKitGTK's DMA-BUF renderer fails on NVIDIA's
+    // driver ("Failed to create GBM buffer") and the window stays grey. The
+    // same binary outside the AppImage works, so the renderer is turned off
+    // only there, and only when the user has not set the variable.
+    if std::env::var_os("APPIMAGE").is_some()
+        && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+    {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+    // GTK takes the Wayland app id and the X11 WM_CLASS from the program
+    // name, which is the binary's (nisaba-desktop) unless set. Compositors
+    // look up the .desktop file by that name.
+    glib::set_prgname(Some(DESKTOP_FILE_ID));
+}
+
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    prepare_linux();
+
     let app = tauri::Builder::default()
         // Two copies on one vault would run two file bridges on one folder
         // and one database. A second launch brings the first window forward.
@@ -101,10 +128,7 @@ pub fn run() {
                 Vec::new()
             };
             let webview_dir = places.webview.clone();
-            let desktop = commands::Desktop::new(places, extra);
-            // Start the server on the last vault while the window loads.
-            desktop.open_last(app.handle().clone());
-            app.manage(desktop);
+            app.manage(commands::Desktop::new(places, extra));
 
             let mut window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -127,6 +151,11 @@ pub fn run() {
                 window = window.data_directory(dir);
             }
             window.build()?;
+            // Start the server on the last vault while the window loads.
+            // After the window exists, so the vault's name can go in its
+            // title; the page cannot call in before setup returns.
+            app.state::<commands::Desktop>()
+                .open_last(app.handle().clone());
             Ok(())
         })
         .build(tauri::generate_context!())
