@@ -2,7 +2,8 @@
 //
 //   npm run test:e2e -w @nisaba/web            build the server and the web client, run everything
 //   SKIP_BUILD=1 node tests/run.ts M A         only some sections (setup always runs)
-//   BROWSER=chrome node tests/run.ts           installed Chrome instead of Edge (default on Linux)
+//   BROWSER=chrome node tests/run.ts           a Playwright channel (default: msedge on Windows, chrome elsewhere);
+//                                              CHROME_PATH=/path/to/chrome for an executable. See launchBrowser().
 //
 // Sections:
 //   M  the TypeScript doc model against the server's Rust projection (Node client, no browser)
@@ -11,12 +12,15 @@
 //   C  editor stays equal to the doc after an import that changed body and properties (C2c)
 //   V  vault: browser edit -> .md on disk, disk edit -> browser, properties both ways
 //   D  create, rename and delete from the UI
+//   I  offline index: search, backlinks, updates from the browser and from disk
+//   W  schemas and views: properties form, table, kanban, calendar, saved view files, offline
 //   T  one writing tab per browser
+//   P  2,000-row table: first sync, index build, render time
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parse as parseYaml } from 'yaml';
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
+import type { Browser, BrowserContext, Page } from 'playwright-core';
 import { SyncClient } from '../src/sync/client.ts';
 import { MemoryStorage } from '../src/sync/store.ts';
 import { Vault } from '../src/sync/vault.ts';
@@ -28,6 +32,7 @@ import {
   check,
   count,
   freePort,
+  launchBrowser,
   ms,
   readIfExists,
   results,
@@ -81,6 +86,51 @@ fs.writeFileSync(
     'Unicode: æøå 漢字 🙂',
     '',
   ].join('\n'),
+);
+
+// For the index and views: a schema, two topics that link to each other's
+// files, a person a relation points at.
+const pad2 = (n: number) => String(n).padStart(2, '0');
+const now = new Date();
+const THIS_MONTH = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}`;
+const RELEASE = `${THIS_MONTH}-15`;
+fs.mkdirSync(path.join(VAULT, '.nisaba', 'schemas'), { recursive: true });
+fs.writeFileSync(
+  path.join(VAULT, '.nisaba', 'schemas', 'topic.md'),
+  [
+    '---',
+    'type: schema',
+    'name: topic',
+    'version: 1',
+    'properties:',
+    '  status:',
+    '    type: select',
+    '    options: [to stream, recorded, in progress, done]',
+    '  release_date:',
+    '    type: date',
+    '  owner:',
+    '    type: relation',
+    '    target_type: person',
+    '  priority: number',
+    '  published: checkbox',
+    '  channels:',
+    '    type: multi_select',
+    '    options: [youtube, blog]',
+    '---',
+    'Topics in the content pipeline.',
+    '',
+  ].join('\n'),
+);
+fs.mkdirSync(path.join(VAULT, 'topics'));
+fs.mkdirSync(path.join(VAULT, 'people'));
+fs.writeFileSync(path.join(VAULT, 'people', 'Theo.md'), '---\ntype: person\n---\n# Theo\n');
+fs.writeFileSync(
+  path.join(VAULT, 'topics', 'Why Notion.md'),
+  `---\ntype: topic\nstatus: in progress\nrelease_date: ${RELEASE}\nowner: "[[Theo]]"\npriority: 2\n---\n# Why I still use Notion\n\nNotion went down while recording the zeppelin episode.\n`,
+);
+fs.writeFileSync(
+  path.join(VAULT, 'topics', 'Obsidian.md'),
+  '---\ntype: topic\nstatus: to stream\npriority: 1\n---\n# Obsidian bases\n\nCompare with [[Why Notion]].\n',
 );
 
 const server = new Server({ port: await freePort(), token: TOKEN, dataDir: path.join(TMP, 'data'), vaultDir: VAULT, webDir: path.join(WEB_DIR, 'dist') });
@@ -177,7 +227,7 @@ try {
         !lines.some((l) => l.startsWith('flag:')),
       JSON.stringify(front.slice(0, 400)),
     );
-    // A list replaced by a scalar (Rust's apply_parsed would leave the list on).
+    // A list replaced by a scalar: the list's values are switched off.
     vault.setProp(doc, 'tags', 'single');
     const scalarShown = await waitFor(() => fileProps(readIfExists(fileAt('model/values.md')) ?? '').tags === 'single', 5000);
     check('M5', 'A scalar set over a list property replaces the list in the file', scalarShown !== false);
@@ -195,10 +245,9 @@ try {
   }
 
   // ---------- browser ----------
-  const needBrowser = ['A', 'B', 'C', 'V', 'D', 'T'].some(want);
+  const needBrowser = ['A', 'B', 'C', 'V', 'D', 'I', 'W', 'T', 'P'].some(want);
   if (needBrowser) {
-    const channel = process.env.BROWSER ?? (process.platform === 'win32' ? 'msedge' : 'chrome');
-    browser = await chromium.launch({ channel, headless: true });
+    browser = await launchBrowser();
     const newContext = async (name: string, token = TOKEN) => {
       const ctx = await browser!.newContext();
       await ctx.addInitScript(
@@ -412,11 +461,194 @@ try {
       await bad.close();
     }
 
+    // ---------- I. Offline index: search, backlinks, updates ----------
+    const indexReady = (p: Page) => p.waitForFunction(() => (window as any).__nisaba?.session.indexer.state === 'ready', null, { timeout: 30_000 });
+    const WHY = idInFile('topics/Why Notion.md')!;
+    const OBS = idInFile('topics/Obsidian.md')!;
+    const THEO = idInFile('people/Theo.md')!;
+    async function notesTab(p: Page) {
+      if ((await p.locator('[data-testid=search]').count()) === 0) await p.click('[data-testid=tab-notes]');
+    }
+    /** Search in the sidebar until the note shows up. */
+    async function searchFinds(p: Page, text: string, id: string, timeout = 10_000) {
+      await notesTab(p);
+      await p.fill('[data-testid=search]', text);
+      const t = await waitFor(async () => (await p.locator(`[data-testid=search-result][data-id="${id}"]`).count()) > 0, timeout, 25);
+      return t;
+    }
+    async function openNote(p: Page, id: string) {
+      await notesTab(p);
+      await p.fill('[data-testid=search]', '');
+      await p.click(`[data-testid=note-list] [data-id="${id}"]`);
+      await p.waitForFunction((id) => (window as any).__nisabaEditor?.id === id, id, { timeout: 10_000 });
+    }
+    if (want('I')) {
+      await Promise.all([indexReady(p1), indexReady(p2)]);
+      const info = await p1.evaluate(() => (window as any).__nisaba.session.indexer.info);
+      const startMs = await p1.evaluate(() => (window as any).__nisaba.session.indexer.stats.startMs as number);
+      check('I0', 'The index runs in a worker: SQLite WebAssembly, stored in OPFS for the writing tab', info?.storage === 'opfs', `${JSON.stringify(info)}, first pass ${startMs.toFixed(0)} ms`);
+
+      const found = await searchFinds(p1, 'zeppelin', WHY);
+      const mark = found !== false ? await p1.locator(`[data-testid=search-result][data-id="${WHY}"] mark`).first().textContent() : '';
+      check('I1', 'Search finds a note by a word in its body, and marks the match', found !== false && mark?.toLowerCase() === 'zeppelin', ms(found));
+      check('I1b', 'Search matches the start of a word in the title', (await searchFinds(p1, 'obsid', OBS)) !== false);
+
+      await openNote(p1, WHY);
+      await p1.click('.cm-content');
+      await p1.keyboard.press('Control+End');
+      await p1.keyboard.type(' quixotic');
+      const here = await searchFinds(p1, 'quixotic', WHY);
+      const there = await searchFinds(p2, 'quixotic', WHY);
+      check('I2', 'Typing in a note updates the index here and in the other browser', here !== false && there !== false, `here ${ms(here)}, other browser ${ms(there)}`);
+
+      fs.writeFileSync(fileAt('topics/Obsidian.md'), readIfExists(fileAt('topics/Obsidian.md'))!.replace('Compare with', 'A xylophone. Compare with'));
+      fs.writeFileSync(fileAt('topics/Fresh.md'), '# Fresh\n\nMarzipan from disk.\n');
+      const fromDisk = await searchFinds(p1, 'xylophone', OBS, 15_000);
+      const newOnDisk = await waitFor(async () => {
+        const id = idInFile('topics/Fresh.md');
+        return id && (await searchFinds(p2, 'marzipan', id, 500)) !== false;
+      }, 15_000);
+      check('I3', 'Edits and new files on disk (vault mode) reach the index', fromDisk !== false && newOnDisk !== false, `edit ${ms(fromDisk)}, new file ${ms(newOnDisk)}`);
+
+      await openNote(p1, WHY);
+      const back = await waitFor(async () => (await p1.locator(`[data-testid=backlink][data-id="${OBS}"]`).count()) === 1, 5000);
+      fs.writeFileSync(fileAt('people/Theo.md'), readIfExists(fileAt('people/Theo.md'))!.replace('# Theo', '# Theo\n\nHosts [[why notion]].'));
+      const liveBack = await waitFor(async () => (await p1.locator(`[data-testid=backlink][data-id="${THEO}"]`).count()) === 1, 10_000);
+      const outlink = await waitFor(async () => (await p1.locator(`[data-testid=outlink][data-id="${THEO}"]`).count()) === 1, 5000);
+      check('I4', 'Backlinks (by file name, any case) and outbound links, updated when another file starts linking', back !== false && liveBack !== false && outlink !== false, `backlink ${ms(back)}, new one from disk ${ms(liveBack)}`);
+    }
+
+    // ---------- W. Schemas and views ----------
+    let viewId = '';
+    const viewFile = '.nisaba/views/New view.md';
+    const diskProps = (rel: string) => fileProps(readIfExists(fileAt(rel)) ?? '');
+    if (want('W')) {
+      await Promise.all([indexReady(p1), indexReady(p2)]);
+      await openNote(p1, WHY);
+      const form = await waitFor(async () => (await p1.locator('[data-testid=properties][data-schema=topic]').count()) === 1, 10_000);
+      const statusSel = p1.locator('[data-testid=prop-row][data-key=status] select');
+      const options = form !== false ? await statusSel.locator('option').allTextContents() : [];
+      const dateType = await p1.locator('[data-testid=prop-row][data-key=release_date] input').getAttribute('type').catch(() => null);
+      const owner = await p1.locator('[data-testid=prop-row][data-key=owner] input').inputValue().catch(() => '');
+      const missing = await p1.locator('[data-testid=prop-row][data-key=published] input[type=checkbox]').count();
+      await statusSel.selectOption('recorded');
+      await p1.locator('[data-testid=prop-row][data-key=channels] label', { hasText: 'youtube' }).locator('input').check();
+      const written = await waitFor(() => {
+        const p = diskProps('topics/Why Notion.md');
+        return p.status === 'recorded' && JSON.stringify(p.channels) === '["youtube"]';
+      }, 5000);
+      check(
+        'W1',
+        'Properties form from the schema: a select with the options, a date input, a relation, unset properties shown; edits reach the file',
+        form !== false && options.join('|') === '|to stream|recorded|in progress|done' && dateType === 'date' && owner === 'Theo' && missing === 1 && written !== false,
+        `options ${JSON.stringify(options)}, date input ${dateType}, owner ${JSON.stringify(owner)}`,
+      );
+
+      await p1.click('[data-testid=tab-views]');
+      await p1.click('[data-testid=new-view]');
+      const created = await waitFor(() => diskProps(viewFile).type === 'view' && diskProps(viewFile).layout === 'table', 10_000);
+      viewId = idInFile(viewFile) ?? '';
+      await p1.waitForSelector(`[data-testid=view][data-view="${viewId}"]`, { timeout: 10_000 });
+      await p1.fill('[data-testid=filter-property]', 'type');
+      await p1.selectOption('[data-testid=filter-op]', 'eq');
+      await p1.fill('[data-testid=filter-value]', 'topic');
+      await p1.click('[data-testid=filter-add]');
+      await p1.fill('[data-testid=view-name]', 'Pipeline');
+      await p1.press('[data-testid=view-name]', 'Enter');
+      const filtered = await waitFor(async () => {
+        const p = diskProps(viewFile);
+        const ids = await p1.locator('[data-testid=row]').evaluateAll((els) => els.map((e) => e.getAttribute('data-id')).sort());
+        return JSON.stringify(p.filters) === '["type == topic"]' && p.name === 'Pipeline' && JSON.stringify(ids) === JSON.stringify([WHY, OBS].sort());
+      }, 10_000);
+      check('W2', 'New view from the UI is a file in .nisaba/views/; a filter and a name added in the UI are written to it and applied', created !== false && filtered !== false, `${viewFile}: ${JSON.stringify(diskProps(viewFile))}`);
+
+      // Disk to UI: columns and sort written in the file show up in the table.
+      fs.writeFileSync(fileAt(viewFile), readIfExists(fileAt(viewFile))!.replace('type: view\n', 'order: file.name, status, priority, release_date\nsort: priority desc\ntype: view\n'));
+      const cols = await waitFor(async () => {
+        const keys = await p1.locator('[data-testid=table] .th').evaluateAll((els) => els.map((e) => e.getAttribute('data-key')));
+        const first = await p1.locator('[data-testid=row]').first().getAttribute('data-id');
+        return keys.join(',') === 'file.name,status,priority,release_date' && first === WHY;
+      }, 10_000);
+      check('W3', 'Columns and sort edited in the view file on disk show up in the table', cols !== false, ms(cols));
+
+      await p1.click(`[data-testid=row][data-id="${WHY}"] [data-key=priority] button`);
+      await p1.fill('[data-testid=cell-editor]', '5');
+      await p1.press('[data-testid=cell-editor]', 'Enter');
+      const cell = await waitFor(() => diskProps('topics/Why Notion.md').priority === 5, 5000);
+      await p1.click(`[data-testid=row][data-id="${OBS}"] [data-key=status] button`);
+      await p1.selectOption('[data-testid=cell-editor]', 'done');
+      const cell2 = await waitFor(() => diskProps('topics/Obsidian.md').status === 'done', 5000);
+      check('W4', 'Editing table cells (number, select) writes the frontmatter on disk', cell !== false && cell2 !== false, `${ms(cell)}, ${ms(cell2)}`);
+
+      await p1.click('[data-testid=layout-kanban]');
+      await p1.selectOption('[data-testid=group-by]', 'status');
+      await p2.click('[data-testid=tab-views]');
+      await p2.click(`[data-testid=view-item][data-id="${viewId}"]`);
+      const card = (p: Page, value: string, id: string) => p.locator(`[data-testid=kanban-column][data-value="${value}"] [data-testid=card][data-id="${id}"]`);
+      const shown = await waitFor(async () => (await card(p1, 'recorded', WHY).count()) === 1 && (await card(p2, 'recorded', WHY).count()) === 1, 10_000);
+      await p1.dragAndDrop(`[data-testid=card][data-id="${WHY}"]`, '[data-testid=kanban-column][data-value="in progress"]');
+      const moved = await waitFor(() => diskProps('topics/Why Notion.md').status === 'in progress', 5000);
+      const seen = await waitFor(async () => (await card(p2, 'in progress', WHY).count()) === 1, 10_000);
+      const layoutOnDisk = diskProps(viewFile);
+      check(
+        'W5',
+        'Kanban by a select property: dragging a card sets the property on disk, and the other browser sees the card move',
+        shown !== false && moved !== false && seen !== false && layoutOnDisk.layout === 'kanban' && layoutOnDisk.group_by === 'status',
+        `card shown ${ms(shown)}, file ${ms(moved)}, other browser ${ms(seen)}`,
+      );
+
+      await p1.click('[data-testid=layout-calendar]');
+      await p1.selectOption('[data-testid=date-property]', 'release_date');
+      const item = (day: string) => p1.locator(`[data-testid=calendar-day][data-date="${day}"] [data-testid=calendar-item][data-id="${WHY}"]`);
+      const dated = await waitFor(async () => (await item(RELEASE).count()) === 1, 10_000);
+      await p1.dragAndDrop(`[data-testid=calendar-item][data-id="${WHY}"]`, `[data-testid=calendar-day][data-date="${THIS_MONTH}-20"]`);
+      const redated = await waitFor(() => diskProps('topics/Why Notion.md').release_date === `${THIS_MONTH}-20`, 5000);
+      check('W6', 'Calendar shows a dated note on its day; dragging it to another day changes the date on disk', dated !== false && redated !== false, `${ms(dated)}, ${ms(redated)}`);
+
+      // The view file as the server wrote it, after the UI edits: one normalised layout.
+      await waitFor(() => diskProps(viewFile).date_property === 'release_date', 5000);
+      const expected = [
+        '---',
+        `id: ${viewId}`,
+        'date_property: release_date',
+        'filters:',
+        '  - type == topic',
+        'group_by: status',
+        'layout: calendar',
+        'name: Pipeline',
+        'order: file.name, status, priority, release_date',
+        'sort: priority desc',
+        'type: view',
+        '---',
+        '',
+      ].join('\n');
+      const onDisk = readIfExists(fileAt(viewFile));
+      fs.writeFileSync(fileAt(viewFile), onDisk!.replace('name: Pipeline', 'name: Pipeline from disk').replace('layout: calendar', 'layout: table'));
+      const back = await waitFor(
+        async () =>
+          (await p2.locator(`[data-testid=view-item][data-id="${viewId}"]`).textContent())?.includes('Pipeline from disk') &&
+          (await p2.locator(`[data-testid=view][data-view="${viewId}"]`).getAttribute('data-layout')) === 'table',
+        10_000,
+      );
+      check('W7', 'Saved view round trip: the file the UI produced is in the normalised layout, and edits to it on disk reach the UI', onDisk === expected && back !== false, onDisk === expected ? ms(back) : JSON.stringify(onDisk));
+
+      // Offline after a reload: the stored index opens without a rebuild and search works.
+      await ctx1.setOffline(true);
+      await waitFor(async () => (await status(p1)) !== 'online', 5000);
+      await p1.reload();
+      await indexReady(p1);
+      const after = await p1.evaluate(() => (window as any).__nisaba.session.indexer.info);
+      const offlineFind = await searchFinds(p1, 'zeppelin', WHY);
+      await ctx1.setOffline(false);
+      check('W8', 'Offline after a reload: the index is read back from OPFS (no rebuild) and search works', after?.storage === 'opfs' && after?.rebuilt === false && offlineFind !== false, JSON.stringify(after));
+      await waitFor(async () => (await status(p1)) === 'online', 15_000);
+    }
+
     // ---------- T. One writing tab ----------
     if (want('T')) {
-      // Section D left p1 on a note it deleted; go back to the shared note.
-      await p1.click(`[data-id="${NOTE}"]`);
-      await p1.waitForFunction((id) => (window as any).__nisabaEditor?.id === id, NOTE);
+      // Earlier sections left both pages elsewhere; go back to the shared note.
+      await openNote(p1, NOTE);
+      await openNote(p2, NOTE);
       const p2b = await open(ctx2, NOTE, 'Bo second tab');
       const notice = await waitFor(async () => (await p2b.locator('[data-testid=readonly-notice]').count()) === 1, 5000);
       const editable = await p2b.locator('.cm-content').getAttribute('contenteditable');
@@ -454,6 +686,69 @@ try {
       await p2.keyboard.type(' AFTER-CLOSE');
       const reached2 = await waitFor(async () => (await E(p1)).includes('AFTER-CLOSE'), 10_000);
       check('T4', 'Closing the writer tab makes the waiting tab the writer, without a reload', promoted !== false && reached2 !== false, ms(promoted));
+    }
+
+    // ---------- P. 2,000-row table ----------
+    if (want('P')) {
+      const N = 2000;
+      fs.mkdirSync(fileAt('bulk'), { recursive: true });
+      fs.mkdirSync(fileAt('.nisaba/views'), { recursive: true });
+      const statuses = ['to stream', 'recorded', 'in progress', 'done'];
+      for (let i = 0; i < N; i++) {
+        const n = String(i).padStart(4, '0');
+        fs.writeFileSync(fileAt(`bulk/item ${n}.md`), `---\ntype: bulk\nn: ${i}\nstatus: ${statuses[i % 4]}\ndue: ${THIS_MONTH}-${pad2((i % 28) + 1)}\n---\n# Item ${n}\n\nBulk note number ${i}.\n`);
+      }
+      fs.writeFileSync(fileAt('.nisaba/views/Bulk.md'), '---\ntype: view\nname: Bulk\nlayout: table\nfilters: [type == bulk]\norder: file.name, n, status, due\nsort: n asc\n---\n');
+      const imported = await waitFor(() => idInFile(`bulk/item ${String(N - 1).padStart(4, '0')}.md`) && idInFile('.nisaba/views/Bulk.md'), 120_000, 250);
+      const bulkView = idInFile('.nisaba/views/Bulk.md')!;
+      // A fresh browser profile: the first sync and the first index build.
+      const ctx3 = await newContext('Cy');
+      const p3 = await ctx3.newPage();
+      attach(p3, 'Cy');
+      const t0 = performance.now();
+      await p3.goto(`${server.http}/#view=${bulkView}`);
+      await indexReady(p3);
+      const indexed = performance.now() - t0;
+      const firstRows = await waitFor(async () => (await p3.locator('[data-testid=row]').count()) > 0, 60_000);
+      // Docs still arriving when the first pass ends are indexed right after it.
+      await waitFor(async () => (await p3.evaluate(() => (window as any).__nisabaView?.rows as number)) === N, 30_000);
+      const all = performance.now() - t0;
+      const total = await p3.evaluate(() => (window as any).__nisabaView?.rows as number);
+      const startMs = await p3.evaluate(() => (window as any).__nisaba.session.indexer.stats.startMs as number);
+      // First render of the table with the index ready: from the click to rows on screen.
+      const times: number[] = [];
+      const inner: string[] = [];
+      for (let k = 0; k < 3; k++) {
+        await p3.click('[data-testid=view-all]');
+        await p3.waitForSelector('[data-testid=view][data-view="all"] [data-testid=row]');
+        const ms = await p3.evaluate(async (id) => {
+          const t = performance.now();
+          (document.querySelector(`[data-testid=view-item][data-id="${id}"]`) as HTMLElement).click();
+          await new Promise<void>((resolve) => {
+            const tick = () => {
+              const v = (window as any).__nisabaView;
+              if (v?.key === id && v.renderMs > 0 && document.querySelector(`[data-testid=view][data-view="${id}"] [data-testid=row]`)) resolve();
+              else requestAnimationFrame(tick);
+            };
+            tick();
+          });
+          return performance.now() - t;
+        }, bulkView);
+        times.push(ms);
+        const v = await p3.evaluate(() => (window as any).__nisabaView);
+        inner.push(`query ${v.queryMs.toFixed(0)} ms + render ${(v.renderMs - v.queryMs).toFixed(0)} ms`);
+      }
+      const domRows = await p3.locator('[data-testid=row]').count();
+      await p3.locator('[data-testid=table]').evaluate((el) => (el.scrollTop = el.scrollHeight));
+      const last = idInFile(`bulk/item ${String(N - 1).padStart(4, '0')}.md`)!;
+      const scrolled = await waitFor(async () => (await p3.locator(`[data-testid=row][data-id="${last}"]`).count()) === 1, 3000);
+      const best = Math.min(...times);
+      check('P1', `A ${N}-row table renders only the rows in view`, imported !== false && firstRows !== false && total === N && domRows < 100 && scrolled !== false, `${total} rows, ${domRows} in the DOM; fresh browser: index ready ${(indexed / 1000).toFixed(1)} s (first pass ${startMs.toFixed(0)} ms), all rows ${(all / 1000).toFixed(1)} s`);
+      check('P2', `First render of the ${N}-row table after a click is under 300 ms`, best < 300, `click to rows: ${times.map((t) => t.toFixed(0)).join(', ')} ms (${inner.join('; ')})`);
+      const writerIndexed = await waitFor(async () => (await p1.evaluate(() => (window as any).__nisaba?.session.indexer.state)) === 'ready' && (await searchFinds(p1, 'item 1999', last, 1000)) !== false, 60_000);
+      const w = await p1.evaluate(() => (window as any).__nisaba.session.indexer.stats);
+      check('P3', `The open writer tab indexed the ${N} files that arrived from disk`, writerIndexed !== false, `${ms(writerIndexed)}; ${w.indexed} docs in ${w.applies} writes, ${(w.workerMs / 1000).toFixed(1)} s in the worker`);
+      await ctx3.close();
     }
   }
   exitCode = results.every((r) => r.ok) ? 0 : 1;

@@ -11,17 +11,38 @@ concurrency:
 
 jobs:
   web:
-    name: Web and desktop frontend
+    name: Web client (build and end-to-end tests) and desktop frontend
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # The web build compiles crates/nisaba-core to WebAssembly, and the
+      # end-to-end tests run crates/nisaba-server.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/nisaba-core
+            crates/nisaba-server
+      - name: wasm-bindgen version from crates/nisaba-core/Cargo.lock
+        id: wasm-bindgen
+        run: echo "version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' crates/nisaba-core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
       - run: npm ci
       - run: npm run build -w @nisaba/web
       - run: npm run build -w @nisaba/desktop
+      # Google Chrome is preinstalled on ubuntu-latest; tests/run.ts falls back
+      # to Playwright's Chromium and says what it tried if neither is there.
+      - run: npm run test:web
+        env:
+          BROWSER: chrome
 
   server:
     name: Sync server
@@ -49,10 +70,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/nisaba-core
+      - run: cargo fmt --check
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --target wasm32-unknown-unknown --features wasm

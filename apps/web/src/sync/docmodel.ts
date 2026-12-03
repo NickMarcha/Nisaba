@@ -92,9 +92,9 @@ const same = (a: PropValue | undefined, b: PropValue | undefined) => JSON.string
  * Set one property as minimal edits, the way `apply_parsed` does for one key.
  * Does not commit. A list of scalars goes to `set:<key>`; anything else to `props`.
  *
- * One difference from Rust: setting a scalar on a key that holds a list also
- * switches the list's values off. `apply_parsed` leaves them on, and since
- * `read_props` lets lists win, the scalar would not show.
+ * Setting a scalar on a key that holds a list also switches the list's
+ * values off, as `apply_parsed` does: `read_props` lets lists win, so the
+ * scalar would not show otherwise.
  */
 export function setProp(doc: LoroDoc, key: string, value: PropValue): void {
   const current = readProps(doc);

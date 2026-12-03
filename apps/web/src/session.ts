@@ -4,6 +4,8 @@ import { createLogger } from '@nisaba/logger';
 import { SyncClient } from './sync/client.ts';
 import { openIdbStorage } from './sync/store.ts';
 import { Vault } from './sync/vault.ts';
+import { IndexClient } from './index/client.ts';
+import { Indexer } from './index/indexer.ts';
 import type { Role } from './sync/tabs.ts';
 import type { ServerSettings } from './settings.ts';
 
@@ -12,6 +14,7 @@ const log = createLogger('sync');
 export interface Session {
   client: SyncClient;
   vault: Vault;
+  indexer: Indexer;
   role: Role;
   close(): Promise<void>;
 }
@@ -44,6 +47,8 @@ export async function openSession(server: ServerSettings, role: Role): Promise<S
   });
   await client.start();
   const vault = new Vault(client);
+  // The writing tab keeps the index in OPFS; read-only tabs build theirs in memory.
+  const indexer = new Indexer(client, vault, new IndexClient(), { name: storeName(server), persist: role === 'writer' });
 
   // The socket of a page that goes offline can stay open for a long time; close it at once.
   const online = () => client.connect();
@@ -60,6 +65,7 @@ export async function openSession(server: ServerSettings, role: Role): Promise<S
   return {
     client,
     vault,
+    indexer,
     role,
     async close() {
       if (closed) return;
@@ -69,6 +75,7 @@ export async function openSession(server: ServerSettings, role: Role): Promise<S
       removeEventListener('pagehide', flush);
       document.removeEventListener('visibilitychange', hidden);
       await client.close();
+      await indexer.close();
       storage.close();
     },
   };

@@ -31,3 +31,12 @@ getrandom = "0.4"
 
 [dev-dependencies]
 proptest = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Release builds of this crate on its own are the WebAssembly build for the
+# browser (the server builds it as a dependency with its own profile), so
+# they are tuned for size.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

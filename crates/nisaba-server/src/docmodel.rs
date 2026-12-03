@@ -155,6 +155,14 @@ pub fn apply_parsed(doc: &LoroDoc, props: &Props, body: &str) {
                 }
             }
             _ => {
+                // A list that became a single value: switch its items off,
+                // or `read_props` would still show the list.
+                if let Some(PropValue::List(have)) = current.get(k) {
+                    let set = doc.get_map(format!("{SET_PREFIX}{k}").as_str());
+                    for x in have.iter().map(set_key) {
+                        let _ = set.insert(&x, false);
+                    }
+                }
                 if current.get(k) != Some(v) {
                     let _ = scalars.insert(k, to_loro(v));
                 }
@@ -201,6 +209,19 @@ mod tests {
             &doc,
             "---\nid: x\nstatus: a\ntags:\n  - a\n  - b\n---\nhi\n",
         );
+        apply_markdown(&doc, "---\nid: x\ntags:\n  - b\n---\nhi\n");
+        doc.commit();
+        assert_eq!(project(&doc), "---\nid: x\ntags:\n  - b\n---\nhi\n");
+    }
+
+    #[test]
+    fn list_becomes_a_single_value_and_back() {
+        let doc = LoroDoc::new();
+        apply_markdown(&doc, "---\nid: x\ntags:\n  - a\n---\nhi\n");
+        doc.commit();
+        apply_markdown(&doc, "---\nid: x\ntags: foo\n---\nhi\n");
+        doc.commit();
+        assert_eq!(project(&doc), "---\nid: x\ntags: foo\n---\nhi\n");
         apply_markdown(&doc, "---\nid: x\ntags:\n  - b\n---\nhi\n");
         doc.commit();
         assert_eq!(project(&doc), "---\nid: x\ntags:\n  - b\n---\nhi\n");

@@ -869,6 +869,48 @@ async fn schemas_and_views_under_dot_nisaba_sync_like_notes() {
     server.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn list_property_changed_to_one_value_on_disk_stays() {
+    let (data, vault) = (tmp(), tmp());
+    let v = vault.path();
+    write(v, "tagged.md", "---\nid: tag01\ntags: [a]\n---\nBody.\n");
+    let server = start(vault_config(data.path(), v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    until(&mut remote, "tagged.md imported", |c| {
+        c.markdown("tag01").contains("  - a\n")
+    })
+    .await;
+
+    let edited = read(v, "tagged.md")
+        .unwrap()
+        .replace("tags:\n  - a\n", "tags: foo\n");
+    assert!(edited.contains("tags: foo\n"), "{edited}");
+    write(v, "tagged.md", &edited);
+    until(&mut remote, "single value from disk", |c| {
+        c.markdown("tag01").contains("tags: foo\n")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.flush_vault().await;
+    remote.pump_for(Duration::from_millis(100)).await;
+    // The server did not write the list back over the edit.
+    assert_eq!(read(v, "tagged.md").unwrap(), edited);
+    assert!(!remote.markdown("tag01").contains("  - a"));
+
+    // And back to a list.
+    let listed = edited.replace("tags: foo\n", "tags:\n  - b\n");
+    write(v, "tagged.md", &listed);
+    until(&mut remote, "list from disk", |c| {
+        c.markdown("tag01").contains("tags:\n  - b\n")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.flush_vault().await;
+    assert_eq!(read(v, "tagged.md").unwrap(), listed);
+    server.shutdown().await;
+}
+
 // ---- mass-delete guard ------------------------------------------------------
 
 fn write_notes(v: &Path, n: usize) {

@@ -19,3 +19,6 @@ target/
 # Sync server data
 apps/sync-server/sync.db
 !.env.example
+
+# Built from crates/nisaba-core by apps/web/scripts/build-core.mjs
+apps/web/src/generated/

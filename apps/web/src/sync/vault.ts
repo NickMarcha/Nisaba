@@ -43,13 +43,15 @@ export class Vault {
   }
 
   /** A new note: a doc with its id, then its manifest entry. */
-  create(wanted = 'Untitled.md', text = ''): { id: string; path: string } {
+  create(wanted = 'Untitled.md', text = '', props: Record<string, PropValue> = {}): { id: string; path: string } {
     this.writable();
     const norm = normalisePath(wanted);
     if ('error' in norm) throw new Error(norm.error);
     const id = newId();
     // The doc first, so the server never sees an entry without a doc.
-    initDoc(this.client.createDoc(id), id, text);
+    const doc = this.client.createDoc(id);
+    initDoc(doc, id, text);
+    if (Object.keys(props).length) this.updateProps(doc, props, [], 'create');
     const path = freePath(this.manifest, norm.path);
     addFile(this.manifest, id, path);
     this.manifest.commit({ origin: NON_EDITOR_ORIGIN + 'create', message: `create ${path}` });
@@ -82,6 +84,15 @@ export class Vault {
     if (key === 'id') throw new Error('The id cannot be changed.');
     setProp(doc, key, value);
     doc.commit({ origin: NON_EDITOR_ORIGIN + 'props', message: `set ${key}` });
+  }
+
+  /** Set and remove several properties in one commit. */
+  updateProps(doc: LoroDoc, set: Record<string, PropValue>, remove: string[] = [], message = 'update properties'): void {
+    this.writable();
+    if ('id' in set || remove.includes('id')) throw new Error('The id cannot be changed.');
+    for (const [k, v] of Object.entries(set)) setProp(doc, k, v);
+    for (const k of remove) deleteProp(doc, k);
+    doc.commit({ origin: NON_EDITOR_ORIGIN + 'props', message });
   }
 
   deleteProp(doc: LoroDoc, key: string): void {

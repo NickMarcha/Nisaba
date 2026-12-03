@@ -137,3 +137,38 @@ export function run(cmd: string, args: string[], cwd: string): Promise<void> {
     p.once('exit', (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} ${args.join(' ')} exited with ${code}`))));
   });
 }
+
+/**
+ * Start a Chromium-family browser for the tests. Tries, in order: `BROWSER`
+ * (a Playwright channel such as `msedge`, `chrome` or `chromium`) or
+ * `CHROME_PATH` (an executable), then Edge on Windows or Chrome elsewhere,
+ * then Playwright's own Chromium, then Chrome or Chromium at the usual
+ * Linux paths. Fails with a message that lists what was tried.
+ */
+export async function launchBrowser(): Promise<import('playwright-core').Browser> {
+  const { chromium } = await import('playwright-core');
+  const tries: { label: string; opts: Parameters<typeof chromium.launch>[0] }[] = [];
+  if (process.env.CHROME_PATH) tries.push({ label: `CHROME_PATH=${process.env.CHROME_PATH}`, opts: { executablePath: process.env.CHROME_PATH } });
+  if (process.env.BROWSER) tries.push({ label: `BROWSER=${process.env.BROWSER}`, opts: { channel: process.env.BROWSER } });
+  const native = process.platform === 'win32' ? 'msedge' : 'chrome';
+  if (process.env.BROWSER !== native) tries.push({ label: `channel ${native}`, opts: { channel: native } });
+  tries.push({ label: "Playwright's Chromium", opts: {} });
+  for (const p of ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium']) {
+    if (fs.existsSync(p)) tries.push({ label: p, opts: { executablePath: p } });
+  }
+  const errors: string[] = [];
+  for (const t of tries) {
+    try {
+      const b = await chromium.launch({ ...t.opts, headless: true });
+      console.log(`browser: ${t.label} (${b.version()})`);
+      return b;
+    } catch (e) {
+      errors.push(`  ${t.label}: ${String(e instanceof Error ? e.message : e).split('\n')[0]}`);
+    }
+  }
+  throw new Error(
+    `No browser for the end-to-end tests could be started. Tried:\n${errors.join('\n')}\n` +
+      'Install Google Chrome or Microsoft Edge, or run `npx playwright-core install chromium` (add --with-deps on a fresh Linux),\n' +
+      'or set BROWSER to a Playwright channel or CHROME_PATH to a Chromium-based browser.',
+  );
+}

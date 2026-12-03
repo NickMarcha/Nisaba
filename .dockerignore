@@ -8,3 +8,4 @@
 spikes
 deploy
 docs
+**/src/generated

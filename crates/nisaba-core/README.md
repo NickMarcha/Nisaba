@@ -1,6 +1,6 @@
 # nisaba-core
 
-The Rust library shared by the Nisaba server, the desktop app and the web client. It reads Markdown files into properties and body, writes them back out, diffs text line by line, finds links, tags and tasks, and builds rows for the SQLite index.
+The Rust library shared by the Nisaba server, the desktop app and the web client. It reads Markdown files into properties and body, writes them back out, diffs text line by line, finds links, tags and tasks, builds rows for the SQLite index, and holds the index's queries: full-text search, backlinks, and the SQL for saved views.
 
 It is plain functions over strings. There are no CRDT types, no file or network I/O and no async. Each host applies the results to its own Loro documents and runs the SQL itself. See [docs/architecture.md](../../docs/architecture.md) for where it fits.
 
@@ -11,6 +11,8 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo build --target wasm32-unknown-unknown --features wasm
 ```
+
+The web client builds the WebAssembly module and its JavaScript bindings with `npm run build:core` in `apps/web` (`apps/web/scripts/build-core.mjs`), which needs the `wasm-bindgen` CLI at the version in `Cargo.lock`. `tests/sqlite.rs` runs the SQL against real SQLite (rusqlite, bundled) with FTS5.
 
 ## API
 
@@ -23,7 +25,13 @@ cargo build --target wasm32-unknown-unknown --features wasm
 | `text_edits(old, new, unit) -> Vec<TextEdit>` | The same edits as offsets in UTF-8 bytes, chars or UTF-16 units. |
 | `extract(&parsed) -> Extracted` | Wikilinks, tags, tasks and the title. |
 | `index_rows(id, path, &parsed, &extracted) -> IndexRows` | Rows for the `records`, `props`, `links`, `tags` and `tasks` tables. |
-| `SCHEMA_SQL` | `CREATE TABLE` statements for those tables. |
+| `SCHEMA_SQL`, `SCHEMA_VERSION` | `CREATE TABLE` statements for those tables and the FTS5 table `records_fts`, and their version. Hosts rebuild the index when the version changes. |
+| `index::sql` | The statements that delete, insert and rename a record's rows. |
+| `fts_query(text) -> Option<String>` | Turns what a user typed into an FTS5 query: each word as a prefix, all must match. |
+| `query::{SEARCH_SQL, BACKLINKS_SQL, OUTLINKS_SQL}` | Search with snippets, links to a record and links from it. A link resolves to a record by file name, or by path with or without `.md`, ignoring case. |
+| `parse_schema(&props) -> Option<Schema>` | Reads a `type: schema` file. |
+| `parse_view(&props) -> Option<View>`, `parse_filter(text)` | Reads a `type: view` file and one filter line. |
+| `view_sql(&view) -> SqlQuery` | The records a view shows, filtered and sorted, as SQL with parameters. |
 | `new_id() -> String` | A new record id. |
 
 All result types implement serde's `Serialize` and `Deserialize`.

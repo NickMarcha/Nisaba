@@ -224,6 +224,21 @@ fn load_one(yaml: &str) -> Result<Option<YamlOwned>, ParseError> {
     Ok(first)
 }
 
+/// The entries of a YAML mapping, such as the text of a [`PropValue::Yaml`],
+/// each converted the way frontmatter values are (nested maps become
+/// [`PropValue::Yaml`] again). `None` when the text is not a mapping.
+pub(crate) fn yaml_map_entries(yaml: &str) -> Option<Vec<(String, PropValue)>> {
+    match yaml_to_node(load_one(yaml).ok()??).ok()? {
+        Node::Map(entries) => Some(
+            entries
+                .into_iter()
+                .map(|(k, node)| (k, node.into_prop()))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 fn yaml_to_props(yaml: &str) -> Result<Props, ParseError> {
     let Some(doc) = load_one(yaml)? else {
         return Ok(Props::new());

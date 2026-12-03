@@ -81,9 +81,9 @@ Each workspace has one manifest document with a map of `id` to `{path, deleted, 
 
 ### Schemas and views
 
-Schemas and saved views are files in the vault under `.nisaba/`, so they sync and stay with the notes. Per-user preferences such as the last open view and column widths stay local. Whether the view format should match Obsidian Bases is open.
+Schemas and saved views are files in the vault under `.nisaba/`, so they sync and stay with the notes. Per-user preferences such as the last open view and column widths stay local (`localStorage` in the browser).
 
-Schema files keep the format from the original design:
+Schema files keep the format from the original design. They live in `.nisaba/schemas/`; a note uses one through its `type` property:
 
 ```yaml
 ---
@@ -102,11 +102,39 @@ properties:
 ---
 ```
 
-Property types are `text`, `number`, `date`, `select`, `multi_select`, `relation` and `checkbox`.
+Property types are `text`, `number`, `date`, `select`, `multi_select`, `relation` and `checkbox`. A property can also be written as `release_date: date` when it needs no options.
+
+Saved views live in `.nisaba/views/`. **The format is provisional** (December 2026) and open for confirmation. It takes its field names from [Obsidian Bases](https://help.obsidian.md/bases/syntax) so that converting to and from `.base` files stays simple, but it is a Markdown file with frontmatter like every other record, and each setting is a top-level key so that two people changing different settings merge cleanly:
+
+```yaml
+---
+type: view
+name: Topic board
+layout: kanban                  # table, kanban or calendar
+filters:                        # every filter must match
+  - type == topic
+  - status != done
+order: file.name, status, owner # visible properties, in order
+sort: release_date asc, file.name asc
+group_by: status                # kanban columns
+date_property: release_date     # calendar
+---
+```
+
+Differences from Bases:
+
+- `order` and `sort` are comma-separated text. Lists of plain values are sets in the document (they merge per value and are written sorted), so a YAML list would lose its order.
+- Filters are a flat list that must all match, written `property op value` with `==`, `!=`, `>`, `>=`, `<`, `<=`, `contains`, `!contains`, `is empty` and `is not empty`. Bases has nested `and`/`or`/`not` and a formula language; neither is supported.
+- One view per file. A `.base` file can hold several.
+- Besides frontmatter keys, filters and sort can use `file.name`, `file.path`, `file.folder` and `file.tags`, as in Bases.
+
+The core library parses view files and turns them into SQL (`crates/nisaba-core/src/view.rs`), so every host runs the same query.
 
 ### Index
 
-The index is a SQLite database built from the documents. It lives outside the vault, in the app data folder on desktop and in OPFS in the browser. Deleting it loses nothing. Views (table, kanban, calendar) query it.
+The index is a SQLite database built from the documents. It lives outside the vault, in the app data folder on desktop and in OPFS in the browser. Deleting it loses nothing. Views (table, kanban, calendar), full-text search (FTS5 over file name, title and body) and backlinks query it.
+
+In the browser, the index runs in a worker (`apps/web/src/index/`) with the core library as WebAssembly and the official SQLite WebAssembly build on the OPFS SAH-pool VFS, which needs no cross-origin isolation headers. Rows come from the core's `index_rows`, from the Loro documents the browser already stores, so the index works offline. It is updated per document as documents change. At startup it compares a fingerprint of each stored document with the one it indexed and only re-indexes the ones that changed. If the stored schema version differs from the app's, it is dropped and rebuilt. The SAH pool can only be opened by one tab at a time, so the writing tab keeps the index on disk and read-only tabs build their own in memory. If OPFS is not available the writing tab also falls back to memory, and the footer says so.
 
 ## Sync
 
@@ -193,7 +221,8 @@ Plain functions with no CRDT types in them:
 - `project(props, body) -> markdown`
 - `diff(old, new) -> line edits`
 - `index_rows(record) -> rows`
-- view query to SQL
+- the index schema, full-text search, backlinks and outbound links as SQL
+- schema and view files parsed, and a view turned into SQL
 
 Each host applies the results to its own Loro documents and runs the SQL. Keeping CRDT types out of the core avoids two WebAssembly modules in the browser each holding a copy of the same document.
 
@@ -215,7 +244,7 @@ It also:
 - CodeMirror 6 with `loro-codemirror` for editing, live cursors and undo. The spike found two bugs in `loro-codemirror`: undo left the editor out of step with the document, and a sync batch containing a property change and a body change dropped the body change. Both fixes are a few lines and should go upstream. Until then the project carries a patched copy in `apps/web/src/vendor/loro-codemirror/`.
 - `loro-crdt` using the web build with a separate `.wasm` file, 1.3 MB gzipped.
 - The core library as WebAssembly, and the official SQLite WebAssembly build on OPFS in a worker for the offline index.
-- Large views only render visible rows. A 2,000-row table rendered in full took 429 ms in WebKitGTK and 238 ms in Chromium.
+- Large views only render visible rows. A 2,000-row table rendered in full took 429 ms in WebKitGTK and 238 ms in Chromium; with only visible rows drawn, the view query and first render of 2,000 rows take well under 300 ms in Chromium (`npm run test:web`, check P2).
 
 ### Desktop
 

@@ -38,16 +38,24 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
 1. ~~CodeMirror with `loro-codemirror`, presence and undo.~~ Done: `apps/web` runs on `crates/nisaba-server` with no Yjs. The sync client, doc model, manifest and data layer are in `apps/web/src/sync/`, and every change (typing, properties, create, rename, delete) is a Loro edit. `loro-codemirror` 0.3.3 is carried as a patched copy in `apps/web/src/vendor/loro-codemirror/` with the two spike fixes. The server's content security policy now allows WebAssembly (`'wasm-unsafe-eval'`), so `nisaba-server` with `NISABA_WEB_DIR=apps/web/dist` is a working pair.
 2. ~~Offline storage in IndexedDB, and one writing tab per browser.~~ Done: docs, `last_seq` and unacked docs are stored together in IndexedDB; reconnect sends `hello` with `last_seq` and the dirty docs. A service worker caches the app shell. The tab holding a Web Lock writes; other tabs are read-only with their own live connection and can take over. `npm run test:web` runs 30 end-to-end checks against a real server in vault mode (spike checks A1–A4, B0–B3, C2c, plus vault, create/rename/delete, tabs, and TypeScript against the Rust projection). Follow-ups:
    - send the `loro-codemirror` fixes upstream and drop the vendored copy
-   - run `npm run test:web` in CI on Linux (only run on Windows with Edge so far)
+   - ~~run `npm run test:web` in CI on Linux~~ added to the CI `web` job (Chrome on `ubuntu-latest`); not yet seen passing there
    - the Docker image now runs `crates/nisaba-server`; the prototype desktop app still speaks the old protocol and cannot sync with it until Phase 3
-   - server bug: changing a list property to a single value on disk (`tags: [a]` to `tags: foo`) keeps the list, and the server writes it back over the edit
+   - ~~server bug: changing a list property to a single value on disk keeps the list~~ fixed in `apply_parsed`, with a test in `crates/nisaba-server/tests/vault.rs`
    - docs that were never opened are stored as a growing list of updates; compact them in the background
    - a read-only tab keeps updates for docs it has not opened in memory
    - a conflict copy (`copy` in an ack) moves the local replica to the new id; not tested in a browser
    - browsers cannot write a float with no fraction: `3.0` set in the browser is written as `3`
-   - the table, kanban and calendar views are hidden behind a placeholder until step 4
-3. Offline index with the core in WebAssembly and SQLite on OPFS.
-4. Table, kanban and calendar views that only render visible rows. Properties form. Schemas and saved views in `.nisaba/`.
+3. ~~Offline index with the core in WebAssembly and SQLite on OPFS.~~ Done: `crates/nisaba-core` builds for `wasm32` (`npm run build:core` in `apps/web`, which needs the `wasm-bindgen` CLI at the version in `Cargo.lock`; CI and the Dockerfile install it). The index runs in a worker (`apps/web/src/index/`) with the official SQLite WebAssembly build on the OPFS SAH-pool VFS, built from the stored Loro docs and updated per doc. At start it re-indexes only docs whose stored state changed, and it is rebuilt when the schema version changes. The core gained full-text search (FTS5), backlinks and outbound links as SQL. Search, the backlinks panel and the views use it. The core build adds about 240 KB gzipped of WebAssembly and SQLite about 400 KB, both loaded by the worker only. Follow-ups:
+   - read-only tabs build their own index in memory, since the SAH pool is held by one tab
+   - the index skips flushes and the rollback journal for speed; a crash during a commit can damage it, which a `quick_check` at start catches and answers with a rebuild
+   - a fresh browser receiving 2,000 docs takes about 7 s before the index is ready, most of it the first sync on the main thread
+   - the SQLite package emits its worker1 and OPFS-proxy scripts, which the app does not use; the service worker caches them anyway
+4. ~~Table, kanban and calendar views that only render visible rows. Properties form. Schemas and saved views in `.nisaba/`.~~ Done: `apps/web/src/views/`. Views are files in `.nisaba/views/` in a provisional format modelled on Obsidian Bases (see [Architecture](architecture.md#schemas-and-views), open for confirmation). Cells, kanban cards and calendar entries edit the note's properties through its Loro doc. The properties form follows the schema for the note's `type`. A 2,000-row table renders about 30 rows, and takes 100–150 ms from the click to rows on screen in Edge (query about 100 ms). Column widths, the calendar month and the last open view are kept per browser. Follow-ups:
+   - the view format needs a decision (keep, or move closer to `.base` files)
+   - filters are a flat AND list; no OR groups or formulas
+   - no way to create a schema from the UI; schemas are written by hand
+   - calendar shows one month and only dates (no times or ranges)
+   - a view's rows carry every property of each record to the main thread; trim to the visible columns for very large vaults
 
 ## Phase 3: desktop
 

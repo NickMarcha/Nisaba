@@ -23,6 +23,8 @@ export interface DocWrite {
 export interface Storage {
   readMeta(): Promise<StoredMeta | null>;
   readDoc(id: string): Promise<Uint8Array[] | null>;
+  /** Several docs in one read, in the order of `ids`. */
+  readDocs(ids: string[]): Promise<(Uint8Array[] | null)[]>;
   /** Starts the write before returning, so a call from `pagehide` still gets to disk. */
   write(docs: Map<string, DocWrite>, meta: StoredMeta): Promise<void>;
   close(): void;
@@ -37,6 +39,9 @@ export class MemoryStorage implements Storage {
   }
   async readDoc(id: string) {
     return this.docs.get(id)?.slice() ?? null;
+  }
+  async readDocs(ids: string[]) {
+    return ids.map((id) => this.docs.get(id)?.slice() ?? null);
   }
   async write(docs: Map<string, DocWrite>, meta: StoredMeta) {
     for (const [id, w] of docs) {
@@ -78,6 +83,10 @@ export async function openIdbStorage(name: string): Promise<Storage> {
     async readDoc(id) {
       const tx = db.transaction(DOCS, 'readonly');
       return ((await req(tx.objectStore(DOCS).get(id))) as Uint8Array[] | undefined) ?? null;
+    },
+    async readDocs(ids) {
+      const store = db.transaction(DOCS, 'readonly').objectStore(DOCS);
+      return Promise.all(ids.map(async (id) => ((await req(store.get(id))) as Uint8Array[] | undefined) ?? null));
     },
     write(docs, meta) {
       const tx = db.transaction([DOCS, META], 'readwrite');

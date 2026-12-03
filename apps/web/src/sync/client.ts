@@ -49,6 +49,17 @@ const COMPACT_AFTER = 100;
 const RETRY_MIN_MS = 500;
 const RETRY_MAX_MS = 30_000;
 
+/** FNV-1a over the blobs, with their count and total length. */
+function fingerprint(blobs: Uint8Array[]): string {
+  let h = 0x811c9dc5;
+  let total = 0;
+  for (const b of blobs) {
+    total += b.length;
+    for (let i = 0; i < b.length; i++) h = Math.imul(h ^ b[i], 0x01000193);
+  }
+  return `${blobs.length}.${total}.${(h >>> 0).toString(36)}`;
+}
+
 export class SyncClient {
   readonly docs = new Map<string, LoroDoc>();
   readonly readOnly: boolean;
@@ -89,7 +100,7 @@ export class SyncClient {
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private flushing: Promise<void> = Promise.resolve();
   private ephemerals = new Map<string, EphemeralStore>();
-  private listeners = { status: new Set<Listener>(), pending: new Set<Listener>(), remote: new Set<(id: string) => void>(), replaced: new Set<(from: string, to: string) => void>() };
+  private listeners = { status: new Set<Listener>(), pending: new Set<Listener>(), remote: new Set<(id: string) => void>(), local: new Set<(id: string) => void>(), replaced: new Set<(from: string, to: string) => void>() };
   private closed = false;
 
   constructor(opts: ClientOptions) {
@@ -121,6 +132,11 @@ export class SyncClient {
   onRemote(fn: (id: string) => void) {
     this.listeners.remote.add(fn);
     return () => this.listeners.remote.delete(fn);
+  }
+  /** A doc was changed here (typing, properties, create). */
+  onLocalChange(fn: (id: string) => void) {
+    this.listeners.local.add(fn);
+    return () => this.listeners.local.delete(fn);
   }
   /** A local doc was replaced by a conflict copy with a new id. */
   onReplaced(fn: (from: string, to: string) => void) {
@@ -196,6 +212,56 @@ export class SyncClient {
     return p;
   }
 
+  /**
+   * A cheap fingerprint of each doc's stored state (a hash of its stored
+   * blobs), to tell whether it changed since it was last looked at without
+   * importing it. Empty for docs that are loaded or have queued changes,
+   * since storage is behind for those; absent for docs not stored.
+   */
+  async storedFingerprints(ids: string[]): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    const stored = await this.storage.readDocs(ids);
+    ids.forEach((id, i) => {
+      const blobs = stored[i];
+      if (this.docs.has(id) || this.appendQueue.has(id) || this.loadBuffer.has(id) || this.clearQueue.has(id)) out.set(id, '');
+      else if (blobs?.length) out.set(id, fingerprint(blobs));
+    });
+    return out;
+  }
+
+  /**
+   * The current state of each doc in `ids`, without keeping it loaded: a
+   * loaded doc is returned as is, any other is built from storage plus
+   * what is queued for it, and `temp` says the caller should free it. Docs
+   * this client has nothing for are left out.
+   */
+  async peekDocs(ids: string[]): Promise<Map<string, { doc: LoroDoc; temp: boolean }>> {
+    const out = new Map<string, { doc: LoroDoc; temp: boolean }>();
+    const read = ids.filter((id) => !this.docs.has(id));
+    const queued = new Map(read.map((id) => [id, [...(this.appendQueue.get(id) ?? []), ...(this.loadBuffer.get(id) ?? [])]]));
+    const pos = new Map(read.map((id, i) => [id, i]));
+    const stored = read.length ? await this.storage.readDocs(read.map((id) => (this.clearQueue.has(id) ? '' : id))) : [];
+    for (const id of ids) {
+      const live = this.docs.get(id);
+      if (live) {
+        out.set(id, { doc: live, temp: false });
+        continue;
+      }
+      const blobs = [...(stored[pos.get(id)!] ?? []), ...(queued.get(id) ?? [])];
+      if (!blobs.length) continue;
+      const doc = new LoroDoc();
+      try {
+        doc.importBatch(blobs);
+      } catch (e) {
+        this.log('cannot read stored doc', { id, error: String(e) });
+        doc.free();
+        continue;
+      }
+      out.set(id, { doc, temp: true });
+    }
+    return out;
+  }
+
   /** A new doc for a new id. Only for ids this client just made. */
   createDoc(id: string): LoroDoc {
     if (this.docs.has(id) || this.loading.has(id)) throw new Error(`doc ${id} exists`);
@@ -232,6 +298,7 @@ export class SyncClient {
     this.queueAppend(id, bytes);
     if (this.ready) this.sendUpdate(id, bytes, g);
     if (!wasDirty) this.pendingChanged();
+    for (const fn of this.listeners.local) fn(id);
   }
 
   private sendUpdate(id: string, bytes: Uint8Array, gen: number) {
@@ -372,6 +439,7 @@ export class SyncClient {
     this.listeners.status.clear();
     this.listeners.pending.clear();
     this.listeners.remote.clear();
+    this.listeners.local.clear();
     this.listeners.replaced.clear();
   }
 

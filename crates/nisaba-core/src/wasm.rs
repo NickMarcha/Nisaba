@@ -81,3 +81,92 @@ pub fn new_id() -> String {
 pub fn schema_sql() -> String {
     crate::SCHEMA_SQL.to_string()
 }
+
+#[wasm_bindgen(js_name = schemaVersion)]
+pub fn schema_version() -> u32 {
+    crate::SCHEMA_VERSION
+}
+
+/// The statements of `index::sql`, as `{deleteRecord: [..], insertRecord, ...}`.
+#[wasm_bindgen(js_name = indexSql)]
+pub fn index_sql() -> Result<JsValue, JsError> {
+    use crate::index::sql;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Statements {
+        delete_record: &'static [&'static str],
+        insert_record: &'static str,
+        insert_fts: &'static str,
+        insert_prop: &'static str,
+        insert_link: &'static str,
+        insert_tag: &'static str,
+        insert_task: &'static str,
+        rename_record: &'static [&'static str],
+        search: &'static str,
+        backlinks: &'static str,
+        outlinks: &'static str,
+    }
+    to_js(&Statements {
+        delete_record: sql::DELETE_RECORD,
+        insert_record: sql::INSERT_RECORD,
+        insert_fts: sql::INSERT_FTS,
+        insert_prop: sql::INSERT_PROP,
+        insert_link: sql::INSERT_LINK,
+        insert_tag: sql::INSERT_TAG,
+        insert_task: sql::INSERT_TASK,
+        rename_record: sql::RENAME_RECORD,
+        search: crate::query::SEARCH_SQL,
+        backlinks: crate::query::BACKLINKS_SQL,
+        outlinks: crate::query::OUTLINKS_SQL,
+    })
+}
+
+/// Index rows for a record held as properties and body (a document rather
+/// than a file): extracts links, tags, tasks and the title, then builds the
+/// rows. Same result as `indexRows(id, path, parse(project(props, body)))`.
+#[wasm_bindgen(js_name = recordRows)]
+pub fn record_rows(id: &str, path: &str, props: JsValue, body: &str) -> Result<JsValue, JsError> {
+    let parsed = Parsed {
+        props: from_js(props)?,
+        body: body.to_string(),
+        error: None,
+    };
+    let extracted = crate::extract(&parsed);
+    to_js(&crate::index_rows(id, path, &parsed, &extracted))
+}
+
+/// `null`, or the FTS5 query for what someone typed.
+#[wasm_bindgen(js_name = ftsQuery)]
+pub fn fts_query(input: &str) -> Option<String> {
+    crate::fts_query(input)
+}
+
+/// `null` unless the properties are a schema (`type: schema`).
+#[wasm_bindgen(js_name = parseSchema)]
+pub fn parse_schema(props: JsValue) -> Result<JsValue, JsError> {
+    let props: Props = from_js(props)?;
+    to_js(&crate::parse_schema(&props))
+}
+
+/// `null` unless the properties are a view (`type: view`).
+#[wasm_bindgen(js_name = parseView)]
+pub fn parse_view(props: JsValue) -> Result<JsValue, JsError> {
+    let props: Props = from_js(props)?;
+    to_js(&crate::parse_view(&props))
+}
+
+/// `{sql, params}` for a view object as returned by `parseView`.
+#[wasm_bindgen(js_name = viewSql)]
+pub fn view_sql(view: JsValue) -> Result<JsValue, JsError> {
+    let view: crate::View = from_js(view)?;
+    to_js(&crate::view_sql(&view))
+}
+
+/// One filter as `{property, op, value}`, or an error with the reason.
+#[wasm_bindgen(js_name = parseFilter)]
+pub fn parse_filter(text: &str) -> Result<JsValue, JsError> {
+    match crate::parse_filter(text) {
+        Ok(f) => to_js(&f),
+        Err(e) => Err(JsError::new(&e)),
+    }
+}

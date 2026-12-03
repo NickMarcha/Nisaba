@@ -4,6 +4,24 @@
 #   docker build -t nisaba-server .
 #   docker run -p 8765:8765 -e NISABA_TOKEN=change-me -v nisaba-data:/data nisaba-server
 
+# --- nisaba-core as WebAssembly, for the web client's offline index ---
+# The output does not depend on the target platform, so this runs on the builder's.
+FROM --platform=$BUILDPLATFORM rust:1-bookworm AS core-wasm
+RUN rustup target add wasm32-unknown-unknown
+# The wasm-bindgen CLI has to match the wasm-bindgen crate in Cargo.lock.
+COPY crates/nisaba-core/Cargo.lock /tmp/core.lock
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    v=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' /tmp/core.lock) \
+ && cargo install wasm-bindgen-cli --version "$v" --locked
+WORKDIR /src
+COPY crates/nisaba-core crates/nisaba-core
+WORKDIR /src/crates/nisaba-core
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/crates/nisaba-core/target \
+    cargo build --release --locked --target wasm32-unknown-unknown --features wasm \
+ && wasm-bindgen --target web --out-dir /out --out-name nisaba_core \
+      target/wasm32-unknown-unknown/release/nisaba_core.wasm
+
 # --- web client ---
 FROM node:22-bookworm-slim AS web
 WORKDIR /src
@@ -16,7 +34,8 @@ COPY packages/logger/package.json packages/logger/
 RUN npm ci --workspace @nisaba/web --include-workspace-root --no-audit --no-fund
 COPY packages packages
 COPY apps/web apps/web
-RUN npm run build --workspace @nisaba/web
+COPY --from=core-wasm /out apps/web/src/generated/nisaba-core
+RUN npm run build:bundle --workspace @nisaba/web
 
 # --- server ---
 FROM rust:1-bookworm AS server

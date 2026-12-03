@@ -5,6 +5,11 @@
   import NoteList from './components/NoteList.svelte';
   import NoteEditor from './components/NoteEditor.svelte';
   import PropertiesPanel from './components/PropertiesPanel.svelte';
+  import LinksPanel from './components/LinksPanel.svelte';
+  import SearchResults from './components/SearchResults.svelte';
+  import ViewPane from './views/ViewPane.svelte';
+  import { LiveIndex } from './index/live.svelte.ts';
+  import { VIEWS_DIR, emptyView, prefs, viewProps } from './views/viewfile.ts';
   import type { Session } from './session.ts';
   import type { Mode } from './types.ts';
   import { colorClassFor, getName, getServerUrl, setName, setServerUrl, type ServerSettings } from './settings.ts';
@@ -16,6 +21,8 @@
   const client = session.client;
   // svelte-ignore state_referenced_locally
   const vault = session.vault;
+  // svelte-ignore state_referenced_locally
+  const live = new LiveIndex(session.indexer);
   const readOnly = client.readOnly;
   const MODE_KEY = 'nisaba-web-editor-mode';
 
@@ -25,10 +32,13 @@
   let pending = $state(client.pending);
   let online = $state(navigator.onLine);
   let selectedId = $state<string | null>(idFromHash());
+  let viewId = $state<string | null>(viewFromHash());
+  let query = $state('');
   let doc = $state.raw<LoroDoc | null>(null);
   let docId = $state<string | null>(null);
   let mode = $state<Mode>((localStorage.getItem(MODE_KEY) as Mode) || 'edit');
-  let section = $state<'notes' | 'views'>('notes');
+  // svelte-ignore state_referenced_locally
+  let section = $state<'notes' | 'views'>(viewId !== null ? 'views' : 'notes');
   let error = $state<string | null>(null);
   let serverInput = $state(getServerUrl());
   let nameInput = $state(getName());
@@ -40,6 +50,12 @@
     return m ? decodeURIComponent(m[1]) : null;
   }
 
+  /** `null` for no view, `''` for "All notes". */
+  function viewFromHash(): string | null {
+    const m = location.hash.match(/view=([^&]*)/);
+    return m ? (m[1] === 'all' ? '' : decodeURIComponent(m[1])) : null;
+  }
+
   function select(id: string | null) {
     selectedId = id;
     seenListed = false;
@@ -47,8 +63,34 @@
     history.replaceState(null, '', id ? `#note=${encodeURIComponent(id)}` : location.pathname + location.search);
   }
 
+  function showView(id: string | null) {
+    viewId = id ?? '';
+    section = 'views';
+    prefs.set('last', viewId);
+    history.replaceState(null, '', `#view=${viewId ? encodeURIComponent(viewId) : 'all'}`);
+  }
+
+  function showSection(s: 'notes' | 'views') {
+    if (s === 'views') showView(viewId ?? prefs.get<string>('last', ''));
+    else if (selectedId) select(selectedId);
+    else section = 'notes';
+  }
+
+  function newView() {
+    const made = attempt(() => vault.create(`${VIEWS_DIR}New view.md`, '', viewProps(emptyView('New view'))));
+    if (made) showView(made.id);
+  }
+
+  const viewEntry = $derived(viewId ? (live.views.find((v) => v.id === viewId) ?? null) : null);
+  const indexNote = $derived.by(() => {
+    if (live.state === 'failed') return `Search and views are not available: ${session.indexer.error ?? 'the index did not start'}`;
+    if (!readOnly && live.info?.storage === 'memory') return 'The search index is kept in memory in this browser and is rebuilt on each visit.';
+    return null;
+  });
+
   $effect(() => {
     const offs = [
+      () => live.destroy(),
       vault.onFilesChange(() => (files = vault.files())),
       client.onStatus(() => {
         status = client.status;
@@ -168,12 +210,33 @@
       <button class="new" onclick={createNote} disabled={readOnly} data-testid="new-note">New note</button>
     </div>
     <div class="tabs" role="tablist">
-      <button role="tab" aria-selected={section === 'notes'} class:active={section === 'notes'} onclick={() => (section = 'notes')}>Notes</button>
-      <button role="tab" aria-selected={section === 'views'} class:active={section === 'views'} onclick={() => (section = 'views')}>Views</button>
+      <button role="tab" aria-selected={section === 'notes'} class:active={section === 'notes'} onclick={() => showSection('notes')} data-testid="tab-notes">Notes</button>
+      <button role="tab" aria-selected={section === 'views'} class:active={section === 'views'} onclick={() => showSection('views')} data-testid="tab-views">Views</button>
     </div>
-    <NoteList {files} {selectedId} {readOnly} onSelect={select} onRename={rename} onDelete={remove} />
+    {#if section === 'views'}
+      <div class="views" data-testid="view-list">
+        <button class="row" class:selected={viewId === ''} onclick={() => showView(null)} data-testid="view-all">All notes</button>
+        {#each live.views as v (v.id)}
+          <button class="row" class:selected={viewId === v.id} onclick={() => showView(v.id)} data-testid="view-item" data-id={v.id} title={v.path}>
+            {v.view.name || v.path.slice(VIEWS_DIR.length).replace(/\.md$/i, '')}
+            <span class="layout">{v.view.layout}</span>
+          </button>
+        {/each}
+        {#if !readOnly}<button class="add" onclick={newView} data-testid="new-view">New view</button>{/if}
+      </div>
+    {:else}
+      <div class="search">
+        <input type="search" placeholder="Search notes" bind:value={query} aria-label="Search notes" data-testid="search" onkeydown={(e) => e.key === 'Escape' && (query = '')} />
+      </div>
+      {#if query.trim()}
+        <SearchResults {live} {query} {selectedId} onSelect={select} />
+      {:else}
+        <NoteList {files} {selectedId} {readOnly} onSelect={select} onRename={rename} onDelete={remove} />
+      {/if}
+    {/if}
     <footer>
       <div class="status" data-testid="status" data-status={status}>{statusText}</div>
+      {#if indexNote}<div class="index-note" data-testid="index-note">{indexNote}</div>{/if}
       <label class="name">
         <span>Your name</span>
         <input bind:value={nameInput} onchange={() => setName(nameInput)} title="Shown next to your cursor. Applies after a reload." />
@@ -196,7 +259,11 @@
     {/if}
 
     {#if section === 'views'}
-      <Placeholder message="Table, kanban and calendar views are coming back. They will run on the offline index (roadmap, Phase 2 steps 3 and 4)." />
+      {#if viewId && !viewEntry}
+        <Placeholder message={live.state === 'ready' ? 'This view no longer exists.' : 'Loading the index'} />
+      {:else}
+        <ViewPane {live} {vault} {readOnly} entry={viewEntry} onOpen={select} onSelectView={(id) => showView(id)} />
+      {/if}
     {:else if status === 'unauthorized' && files.length === 0}
       <Placeholder message="The server refused the token. Open the page with #token=... or enter the address with its token in the sidebar." />
     {:else if doc && docId && selectedId === docId}
@@ -209,8 +276,9 @@
         </div>
       </div>
       {#key docId}
-        <PropertiesPanel {doc} {vault} {readOnly} />
+        <PropertiesPanel {doc} {vault} {readOnly} {live} />
         <NoteEditor {doc} id={docId} {client} {readOnly} {mode} {user} files={paths} />
+        <LinksPanel {live} id={docId} onOpen={select} />
       {/key}
     {:else}
       <Placeholder message={files.length ? 'Select a note or create one' : readOnly ? 'No notes yet' : 'No notes yet. Create one with New note.'} />
@@ -344,6 +412,71 @@
 
   .status {
     color: #a1a1aa;
+  }
+
+  .index-note {
+    color: #71717a;
+  }
+
+  .search {
+    padding: 8px 12px 4px;
+  }
+
+  .search input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 5px 8px;
+    font: inherit;
+    font-size: 13px;
+    color: #e2e8f0;
+    background: #252525;
+    border: 1px solid #3a3a3a;
+    border-radius: 4px;
+  }
+
+  .search input:focus {
+    outline: none;
+    border-color: #52525b;
+  }
+
+  .views {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    padding: 4px 0 8px;
+  }
+
+  .views .row {
+    display: flex;
+    justify-content: space-between;
+    width: 100%;
+    padding: 5px 12px 5px 16px;
+    font-size: 13px;
+    text-align: left;
+    color: #a1a1aa;
+    background: none;
+    border: none;
+    border-radius: 0;
+  }
+
+  .views .row:hover {
+    background: #252525;
+    color: #f5f5f5;
+  }
+
+  .views .row.selected {
+    background: #2a2a2a;
+    color: #f5f5f5;
+  }
+
+  .layout {
+    color: #71717a;
+    font-size: 12px;
+  }
+
+  .views .add {
+    margin: 8px 12px 0;
   }
 
   .status[data-status='online'] {

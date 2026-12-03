@@ -43,7 +43,10 @@ export default defineConfig({
   },
   // Pre-bundling moves loro-crdt's JavaScript away from its .wasm file, and the
   // dev server then answers the .wasm request with index.html.
-  optimizeDeps: { exclude: ['loro-crdt'] },
+  // The same for SQLite's .wasm (used by the index worker).
+  optimizeDeps: { exclude: ['loro-crdt', '@sqlite.org/sqlite-wasm'] },
+  // The index worker imports modules and WebAssembly, so it is built as an ES module.
+  worker: { format: 'es' },
   build: {
     target: 'es2022',
     chunkSizeWarningLimit: 1500,

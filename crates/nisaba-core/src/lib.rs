@@ -7,7 +7,10 @@
 //!   line by line, for importing external edits into a text CRDT.
 //! - [`extract`] finds wikilinks, tags, tasks and the title.
 //! - [`index_rows`] turns a record into rows for the SQLite index described
-//!   by [`SCHEMA_SQL`].
+//!   by [`SCHEMA_SQL`]; [`index::sql`] has the statements to write them.
+//! - [`query`] has the read queries: full-text search and links.
+//! - [`parse_schema`] reads a schema file, [`parse_view`] a saved view, and
+//!   [`view_sql`] turns a view into SQL.
 //! - [`new_id`] makes record ids.
 //!
 //! The crate has no CRDT types, no I/O and no async. It builds natively and
@@ -17,8 +20,11 @@ mod diff;
 mod extract;
 mod frontmatter;
 mod id;
-mod index;
+pub mod index;
+pub mod query;
+mod schema;
 mod value;
+mod view;
 
 #[cfg(feature = "wasm")]
 pub mod wasm;
@@ -30,6 +36,12 @@ pub use extract::{extract, Extracted, Link, Tag, Task};
 pub use frontmatter::{normalize_newlines, parse, project, ParseError, Parsed};
 pub use id::{new_id, new_id_from, ID_LEN};
 pub use index::{
-    index_rows, IndexRows, LinkRow, PropRow, RecordRow, TagRow, TaskRow, ValueType, SCHEMA_SQL,
+    file_name, index_rows, IndexRows, LinkRow, PropRow, RecordRow, TagRow, TaskRow, ValueType,
+    SCHEMA_SQL, SCHEMA_VERSION,
 };
+pub use query::fts_query;
+pub use schema::{parse_schema, PropertyDef, PropertyType, Schema};
 pub use value::{PropValue, Props, YAML_KEY};
+pub use view::{
+    parse_filter, parse_view, view_sql, Filter, FilterOp, Layout, SortKey, SqlParam, SqlQuery, View,
+};

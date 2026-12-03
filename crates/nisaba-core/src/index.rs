@@ -1,5 +1,6 @@
 //! Rows for the SQLite index. The crate has no SQLite dependency: hosts run
-//! [`SCHEMA_SQL`] and insert these rows with their own driver.
+//! [`SCHEMA_SQL`] and insert these rows with their own driver, using the
+//! statements in [`sql`].
 
 use serde::{Deserialize, Serialize};
 
@@ -7,20 +8,33 @@ use crate::extract::Extracted;
 use crate::frontmatter::Parsed;
 use crate::value::PropValue;
 
+/// Version of [`SCHEMA_SQL`] and of what goes into the rows. Hosts store it
+/// (for example in `PRAGMA user_version`) and rebuild the index when it
+/// differs, since the index is derived and can always be built again.
+pub const SCHEMA_VERSION: u32 = 3;
+
 /// Tables for the index, shared by every host. Safe to run more than once.
 ///
-/// To reindex a record, delete its rows from every table (`records` by `id`,
-/// the others by `record_id`) and insert the rows from [`index_rows`]. Column
-/// order matches the field order of the row structs.
+/// To reindex a record, run [`sql::DELETE_RECORD`] and insert the rows from
+/// [`index_rows`] with the `INSERT_*` statements in [`sql`]. Column order
+/// matches the field order of the row structs.
+///
+/// `records_fts` is an FTS5 table over the file name, title and body, for
+/// [`crate::query::SEARCH_SQL`]. SQLite must be built with FTS5, which the
+/// official WebAssembly build and rusqlite's bundled build are. Its rowid is
+/// the record's `rid`, so a record's search row is found without a scan.
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS records (
-  id    TEXT PRIMARY KEY,
+  rid   INTEGER PRIMARY KEY,
+  id    TEXT NOT NULL UNIQUE,
   path  TEXT NOT NULL,
+  name  TEXT NOT NULL,
   title TEXT,
   body  TEXT NOT NULL,
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS records_path ON records(path);
+CREATE INDEX IF NOT EXISTS records_name ON records(name COLLATE NOCASE);
 
 CREATE TABLE IF NOT EXISTS props (
   record_id  TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
@@ -45,7 +59,7 @@ CREATE TABLE IF NOT EXISTS links (
   prop_key  TEXT
 );
 CREATE INDEX IF NOT EXISTS links_record ON links(record_id);
-CREATE INDEX IF NOT EXISTS links_target ON links(target);
+CREATE INDEX IF NOT EXISTS links_target ON links(target COLLATE NOCASE);
 
 CREATE TABLE IF NOT EXISTS tags (
   record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
@@ -62,7 +76,62 @@ CREATE TABLE IF NOT EXISTS tasks (
   text      TEXT NOT NULL,
   PRIMARY KEY (record_id, line)
 );
+
+CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
+  id UNINDEXED,
+  name,
+  title,
+  body,
+  tokenize = 'unicode61 remove_diacritics 2'
+);
 ";
+
+/// Statements for writing rows. Parameters are numbered in the field order
+/// of the row structs.
+pub mod sql {
+    /// Removes every row of one record (`?1` = id) from every table,
+    /// including `records_fts`. Run each statement in order.
+    pub const DELETE_RECORD: &[&str] = &[
+        "DELETE FROM props WHERE record_id = ?1",
+        "DELETE FROM links WHERE record_id = ?1",
+        "DELETE FROM tags WHERE record_id = ?1",
+        "DELETE FROM tasks WHERE record_id = ?1",
+        "DELETE FROM records_fts WHERE rowid = (SELECT rid FROM records WHERE id = ?1)",
+        "DELETE FROM records WHERE id = ?1",
+    ];
+    /// `RecordRow`: id, path, name, title, body, error.
+    pub const INSERT_RECORD: &str =
+        "INSERT INTO records (id, path, name, title, body, error) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+    /// The same `RecordRow` again: id, name, title, body. Run it after
+    /// [`INSERT_RECORD`].
+    pub const INSERT_FTS: &str = "INSERT INTO records_fts (rowid, id, name, title, body) VALUES ((SELECT rid FROM records WHERE id = ?1), ?1, ?2, ?3, ?4)";
+    /// `PropRow`: record_id, key, idx, is_list, value_type, value, value_num.
+    pub const INSERT_PROP: &str = "INSERT INTO props (record_id, key, idx, is_list, value_type, value, value_num) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+    /// `LinkRow`: record_id, target, heading, alias, embed, line, prop_key.
+    pub const INSERT_LINK: &str = "INSERT INTO links (record_id, target, heading, alias, embed, line, prop_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+    /// `TagRow`: record_id, tag, line.
+    pub const INSERT_TAG: &str = "INSERT INTO tags (record_id, tag, line) VALUES (?1, ?2, ?3)";
+    /// `TaskRow`: record_id, line, checked, text. A line holds at most one
+    /// task, so a duplicate is ignored.
+    pub const INSERT_TASK: &str =
+        "INSERT OR IGNORE INTO tasks (record_id, line, checked, text) VALUES (?1, ?2, ?3, ?4)";
+    /// Renames a record (`?1` = id, `?2` = new path, `?3` = new name)
+    /// without reindexing it.
+    pub const RENAME_RECORD: &[&str] = &[
+        "UPDATE records SET path = ?2, name = ?3 WHERE id = ?1",
+        "UPDATE records_fts SET name = ?3 WHERE rowid = (SELECT rid FROM records WHERE id = ?1)",
+    ];
+}
+
+/// The name a wikilink uses for a file: the last path segment without its
+/// `.md` extension. `topics/Why Notion.md` gives `Why Notion`.
+pub fn file_name(path: &str) -> &str {
+    let last = path.rsplit('/').next().unwrap_or(path);
+    match last.len().checked_sub(3) {
+        Some(n) if last.is_char_boundary(n) && last[n..].eq_ignore_ascii_case(".md") => &last[..n],
+        _ => last,
+    }
+}
 
 /// All index rows for one record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,6 +147,8 @@ pub struct IndexRows {
 pub struct RecordRow {
     pub id: String,
     pub path: String,
+    /// [`file_name`] of the path, for resolving wikilinks.
+    pub name: String,
     pub title: Option<String>,
     pub body: String,
     /// The frontmatter error from `parse`, as text.
@@ -183,6 +254,7 @@ pub fn index_rows(id: &str, path: &str, parsed: &Parsed, extracted: &Extracted) 
         record: RecordRow {
             id: rid(),
             path: path.to_string(),
+            name: file_name(path).to_string(),
             title: extracted.title.clone(),
             body: parsed.body.clone(),
             error: parsed.error.as_ref().map(ToString::to_string),
@@ -267,6 +339,7 @@ mod tests {
 
         assert_eq!(rows.record.title.as_deref(), Some("Why I still use Notion"));
         assert_eq!(rows.record.path, "topics/notion.md");
+        assert_eq!(rows.record.name, "notion");
         assert_eq!(rows.record.error, None);
 
         let find = |key: &str| {
@@ -322,11 +395,21 @@ mod tests {
 
     #[test]
     fn schema_mentions_every_table() {
-        for table in ["records", "props", "links", "tags", "tasks"] {
+        for table in ["records", "props", "links", "tags", "tasks", "records_fts"] {
             assert!(
-                SCHEMA_SQL.contains(&format!("CREATE TABLE IF NOT EXISTS {table} (")),
+                SCHEMA_SQL.contains(&format!("CREATE TABLE IF NOT EXISTS {table} ("))
+                    || SCHEMA_SQL.contains(&format!("CREATE VIRTUAL TABLE IF NOT EXISTS {table} ")),
                 "{table}"
             );
         }
+    }
+
+    #[test]
+    fn file_names() {
+        assert_eq!(file_name("topics/Why Notion.md"), "Why Notion");
+        assert_eq!(file_name("a.MD"), "a");
+        assert_eq!(file_name("noext"), "noext");
+        assert_eq!(file_name("dir/æø.md"), "æø");
+        assert_eq!(file_name("é"), "é");
     }
 }

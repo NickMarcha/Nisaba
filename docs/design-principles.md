@@ -134,6 +134,7 @@ Schemas carry a `version` field so migrations can be traced.
 | **Markdown copy on the server always on** | Users who only use the web client should own plain files too. This was optional in the original design. |
 | **MCP before built-in agents** | Users of comparable tools value bringing their own agent most. Anytype, Outline and Notion ship official MCP servers. |
 | **Sandboxed iframes for script HTML; plugins later** | Sanitise inline HTML. Scripts run in an iframe with no same-origin access. Plugins wait until the data model is stable, because a plugin API freezes what is under it. Obsidian's experience shows a sandbox cannot be added later. |
+| **Saved views modelled on Obsidian Bases (provisional, open for confirmation)** | A view is a `.md` file in `.nisaba/views/` with `type: view` and Bases field names (`filters`, `order`, `sort`, `group_by`, `layout`), so a converter to `.base` files stays simple and the files merge like other records. Not Bases syntax itself: one view per file, `order` and `sort` are comma-separated text because lists are sets in the document, and filters are a flat list of `property op value` with no formulas. See [Architecture](architecture.md#schemas-and-views). |
 
 ### Kept from March 2026
 
