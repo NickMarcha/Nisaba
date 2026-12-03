@@ -28,7 +28,7 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
 3b. ~~Upstream sync~~ Done: with `NISABA_UPSTREAM_URL` the local server replicates its workspace to a remote server as a client, so the desktop works offline and syncs when online. The remote settles path collisions and duplicate creations; the local server takes its decisions. Follow-ups:
    - ~~a UI for held-back deletes and for the upstream status~~ done in Phase 3 (settings page)
    - per-user tokens upstream, so history shows who made a change rather than `upstream`
-   - test against a real `wss://` server and through a proxy; only `ws://` is tested
+   - ~~test against a real `wss://` server and through a proxy~~ done in December 2026 with v0.2.0: two CachyOS desktops and one Windows desktop syncing through the home server over HTTPS (Tailscale)
    - a doc replaced by the upstream's version (duplicate creation) drops the local history of the losing version from that doc; the content lives on in the conflict copy
    - first sync of a large workspace is one `sync` message (381 KB for 2,000 docs); split it for very large vaults
 4. ~~A test harness with scripted clients that go offline, edit, rename, delete and reconnect. Port the spike checks into it.~~ Done: `crates/nisaba-server/tests/common/` with the spike checks in `tests/scenarios.rs` and a seeded soak test in `tests/soak.rs` (see `tests/README.md`); the browser checks A1–A4, B0–B3 and C2c run in `apps/web/tests/run.ts` (Phase 2); A5 and A6 (latency) are not ported.
