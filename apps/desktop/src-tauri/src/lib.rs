@@ -1,74 +1,158 @@
-mod commands;
-mod indexer;
-mod schema;
-mod vault_guard;
-mod watcher;
+//! The Nisaba desktop app: the web client from `apps/web` in a Tauri window,
+//! and the sync server from `crates/nisaba-server` running in this process
+//! in vault mode on the folder the user picked.
+//!
+//! The window is kept thin. It loads the web client from the app's own
+//! origin and gets the local server's address and token over IPC; the IPC
+//! commands are the ones in [`commands`], for choosing the vault, the remote
+//! server and updates. Everything else goes through the server, as it does
+//! in a browser.
 
-use std::sync::{Arc, Mutex};
-use std::sync::mpsc;
+pub mod commands;
+pub mod local;
+pub mod places;
+
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use tracing_subscriber::EnvFilter;
 
-pub struct VaultWatcherState {
-    pub stop_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+/// Origins of the window's own page. In a debug build the page may come
+/// from the web client's dev server instead (`npm run dev:desktop`).
+pub const DEV_ORIGIN: &str = "http://localhost:5173";
+
+/// True for pages the window may show: its own. Links to anything else open
+/// in the default browser.
+fn is_app_url(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" => {
+            url.host_str() == Some("tauri.localhost")
+                || (cfg!(debug_assertions) && url.origin().ascii_serialization() == DEV_ORIGIN)
+        }
+        "about" => url.as_str() == "about:blank",
+        _ => false,
+    }
 }
 
-/// Whether this copy can update itself. Only the Windows installer build and the
-/// AppImage can: the AUR/deb/rpm packages are updated by the package manager, and
-/// the portable Windows zip ships a `.portable` marker next to the exe.
-#[tauri::command]
-fn updater_supported() -> bool {
-    if cfg!(debug_assertions) {
-        return false;
+fn open_outside(url: &tauri::Url) {
+    if matches!(url.scheme(), "http" | "https" | "mailto") {
+        if let Err(e) = tauri_plugin_opener::open_url(url.as_str(), None::<&str>) {
+            tracing::warn!(%url, error = %e, "could not open the link");
+        }
     }
-    if cfg!(target_os = "windows") {
-        let portable = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join(".portable").exists()))
-            .unwrap_or(false);
-        return !portable;
-    }
-    if cfg!(target_os = "linux") {
-        return std::env::var_os("APPIMAGE").is_some();
-    }
-    false
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Log to stderr and to `nisaba.log` in the app's data folder, since a
+/// release build on Windows has no console. The file starts over once it
+/// passes a few megabytes.
+fn init_logging(dir: &std::path::Path) {
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "nisaba_desktop=info,nisaba_server=info".into());
+    let path = dir.join("nisaba.log");
+    let too_big = std::fs::metadata(&path).is_ok_and(|m| m.len() > 4 << 20);
+    let file = std::fs::create_dir_all(dir).and_then(|_| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(!too_big)
+            .write(true)
+            .truncate(too_big)
+            .open(&path)
+    });
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false);
+    let _ = match file {
+        Ok(f) => builder
+            .with_writer(std::io::stderr.and(std::sync::Mutex::new(f)))
+            .try_init(),
+        Err(_) => builder.with_writer(std::io::stderr).try_init(),
+    };
+}
+
 pub fn run() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "nisaba_desktop=info".into()),
-        )
-        .with_target(true)
-        .init();
-
-    tauri::Builder::default()
-        .plugin(tauri_plugin_shell::init())
+    let app = tauri::Builder::default()
+        // Two copies on one vault would run two file bridges on one folder
+        // and one database. A second launch brings the first window forward.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
-        .manage(vault_guard::VaultRoot::default())
-        .manage(VaultWatcherState {
-            stop_tx: Arc::new(Mutex::new(None)),
-        })
         .invoke_handler(tauri::generate_handler![
+            commands::desktop_state,
+            commands::choose_folder,
             commands::open_vault,
-            commands::list_vault_files,
-            commands::read_file,
-            commands::write_file,
-            commands::rename_file,
-            commands::index_vault,
-            commands::query_blocks,
-            commands::query_links,
-            commands::query_files,
-            commands::watch_vault,
-            commands::load_schemas,
-            commands::load_view_config,
-            commands::save_view_config,
-            commands::update_block_property,
-            commands::log_from_frontend,
-            updater_supported,
+            commands::retry_vault,
+            commands::forget_vault,
+            commands::set_upstream,
+            commands::check_update,
+            commands::install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .setup(|app| {
+            let places = places::Places::new(app.path().app_data_dir()?);
+            init_logging(&places.root);
+            tracing::info!(data = %places.root.display(), portable = places.portable, "starting");
+            let extra = if cfg!(debug_assertions) {
+                vec![DEV_ORIGIN.to_string()]
+            } else {
+                Vec::new()
+            };
+            let webview_dir = places.webview.clone();
+            let desktop = commands::Desktop::new(places, extra);
+            // Start the server on the last vault while the window loads.
+            desktop.open_last(app.handle().clone());
+            app.manage(desktop);
+
+            let mut window =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("Nisaba")
+                    .inner_size(1200.0, 800.0)
+                    .min_inner_size(640.0, 420.0)
+                    .on_navigation(|url| {
+                        let ok = is_app_url(url);
+                        if !ok {
+                            open_outside(url);
+                        }
+                        ok
+                    })
+                    // target="_blank" and window.open: never a second app window.
+                    .on_new_window(|url, _| {
+                        open_outside(&url);
+                        tauri::webview::NewWindowResponse::Deny
+                    });
+            if let Some(dir) = webview_dir {
+                window = window.data_directory(dir);
+            }
+            window.build()?;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building the app");
+
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event {
+            // Write out pending files and close the database before leaving.
+            let desktop = handle.state::<commands::Desktop>();
+            tauri::async_runtime::block_on(desktop.shutdown());
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_app_itself_loads_in_the_window() {
+        let ok = |s: &str| is_app_url(&tauri::Url::parse(s).unwrap());
+        assert!(ok("tauri://localhost/index.html"));
+        assert!(ok("http://tauri.localhost/#note=abc"));
+        assert!(!ok("https://example.com/"));
+        assert!(!ok("http://127.0.0.1:8765/"));
+        assert!(!ok("http://tauri.localhost.evil.example/"));
+        assert!(!ok("file:///etc/passwd"));
+    }
 }

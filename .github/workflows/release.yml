@@ -69,10 +69,23 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      # The window's page is the web client, and its build compiles
+      # crates/nisaba-core to WebAssembly (beforeBuildCommand in tauri.conf.json).
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop/src-tauri
+          workspaces: |
+            apps/desktop/src-tauri
+            crates/nisaba-core
+      - name: wasm-bindgen version from crates/nisaba-core/Cargo.lock
+        id: wasm-bindgen
+        shell: bash
+        run: echo "version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' crates/nisaba-core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
       - run: npm ci
       - uses: tauri-apps/tauri-action@v1
         env:

@@ -1237,3 +1237,61 @@ async fn half_written_read_that_was_imported_is_repaired_by_the_full_file() {
 async fn empty_read_that_was_imported_is_repaired_by_the_full_file() {
     partial_read_then_full_write(Duration::ZERO, empty, false).await;
 }
+
+/// An unplugged drive: the vault folder disappears while the server runs.
+/// Nothing may be deleted, and nothing written to recreate the folder; once
+/// it is back, edits made meanwhile are written and watching resumes.
+#[tokio::test(flavor = "multi_thread")]
+async fn vault_folder_that_disappears_deletes_nothing_and_resumes() {
+    let (data, parent) = (tmp(), tmp());
+    let v = parent.path().join("vault");
+    let away = parent.path().join("unplugged");
+    for i in 0..3 {
+        write(&v, &format!("n{i}.md"), &format!("# Note {i}\n"));
+    }
+    let server = start(vault_config(data.path(), &v)).await;
+    let mut remote = Client::new("remote", &url(&server));
+    remote.connect().await.unwrap();
+    until(&mut remote, "three notes", |c| c.entries().len() == 3).await;
+    let id0 = file_id(&v, "n0.md").unwrap();
+
+    std::fs::rename(&v, &away).expect("rename the vault folder away");
+    let vault = server.vault().unwrap();
+    eventually("the bridge notices the folder is gone", || {
+        vault.is_missing()
+    })
+    .await;
+    assert_eq!(
+        get_json(server.addr, "/api/vault/status").await["missing"],
+        true
+    );
+    // Edits from another device while the folder is gone.
+    remote.append(&id0, "Written while unplugged.\n").await;
+    remote.pump_for(Duration::from_millis(1500)).await;
+    server.flush_vault().await;
+    assert!(!v.exists(), "the folder was not recreated");
+    assert!(
+        remote.entries().values().all(|e| !e.deleted),
+        "no note was deleted: {:?}",
+        remote.entries()
+    );
+
+    std::fs::rename(&away, &v).expect("plug the folder back in");
+    eventually("the bridge notices the folder is back", || {
+        !vault.is_missing()
+    })
+    .await;
+    eventually("the edit made meanwhile is written", || {
+        read(&v, "n0.md").is_some_and(|t| t.contains("Written while unplugged."))
+    })
+    .await;
+    // Watching again: an edit on disk reaches the other device.
+    append(&v, "n1.md", "Edited after the drive came back.\n");
+    let id1 = file_id(&v, "n1.md").unwrap();
+    until(&mut remote, "the disk edit after the return", |c| {
+        c.text(&id1).contains("Edited after the drive came back.")
+    })
+    .await;
+    assert_eq!(remote.entries().values().filter(|e| e.deleted).count(), 0);
+    server.shutdown().await;
+}

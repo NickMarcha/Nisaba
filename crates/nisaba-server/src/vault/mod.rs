@@ -25,7 +25,7 @@ mod writeout;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -157,6 +157,9 @@ pub struct Handle {
     pub stats: Arc<Stats>,
     pub status: Status,
     pub paused: Paused,
+    /// True while the vault folder is gone (an unplugged drive, an unmounted
+    /// share). The bridge then reads, writes and deletes nothing.
+    pub missing: Arc<AtomicBool>,
     tx: mpsc::Sender<Ev>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -188,11 +191,17 @@ impl Handle {
         rx.recv().ok()
     }
 
-    /// `{vault, errors: {path: message}, paused_deletes: {count, since, files}}`
+    /// True while the vault folder cannot be found.
+    pub fn is_missing(&self) -> bool {
+        self.missing.load(Ordering::Relaxed)
+    }
+
+    /// `{vault, missing, errors: {path: message}, paused_deletes: {count, since, files}}`
     /// for `GET /api/vault/status`.
     pub fn status_json(&self) -> serde_json::Value {
         serde_json::json!({
             "vault": self.root.display().to_string(),
+            "missing": self.is_missing(),
             "errors": *self.status.lock().unwrap(),
             "paused_deletes": self.paused.lock().unwrap().json(),
         })
@@ -252,6 +261,8 @@ pub fn start(mut opts: Options, ws: Arc<workspace::Handle>) -> Result<Handle, St
     let stats = Arc::new(Stats::default());
     let status: Status = Arc::default();
     let paused: Paused = Arc::default();
+    let missing: Arc<AtomicBool> = Arc::default();
+    let missing_flag = missing.clone();
     let mut b = Bridge::new(
         opts.clone(),
         ws,
@@ -266,6 +277,7 @@ pub fn start(mut opts: Options, ws: Arc<workspace::Handle>) -> Result<Handle, St
     }
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
     let watch_tx = tx.clone();
+    let watch_tx_again = tx.clone();
     let thread = std::thread::Builder::new()
         .name("vault-bridge".into())
         .spawn(move || {
@@ -282,6 +294,11 @@ pub fn start(mut opts: Options, ws: Arc<workspace::Handle>) -> Result<Handle, St
                 }
             };
             b.startup_scan(rows);
+            let watching = Watching {
+                watcher: Some(watcher),
+                tx: watch_tx_again,
+                missing: missing_flag,
+            };
             let (done_tx, done_rx) = mpsc::channel();
             std::thread::spawn(move || {
                 let ok = done_rx.recv().is_ok();
@@ -291,8 +308,7 @@ pub fn start(mut opts: Options, ws: Arc<workspace::Handle>) -> Result<Handle, St
                     Err("the vault bridge stopped during the startup scan".into())
                 });
             });
-            run(b, rx, vec![done_tx]);
-            drop(watcher);
+            run(b, rx, vec![done_tx], watching);
         })
         .map_err(|e| e.to_string())?;
     match ready_rx.recv() {
@@ -306,6 +322,7 @@ pub fn start(mut opts: Options, ws: Arc<workspace::Handle>) -> Result<Handle, St
         stats,
         status,
         paused,
+        missing,
         tx,
         thread: Mutex::new(Some(thread)),
     })
@@ -332,6 +349,43 @@ type Watcher = notify_debouncer_full::Debouncer<
     notify_debouncer_full::notify::RecommendedWatcher,
     notify_debouncer_full::RecommendedCache,
 >;
+
+/// The watcher, and what is needed to start it again after the vault folder
+/// was gone: a watch on a removed folder does not come back by itself.
+struct Watching {
+    watcher: Option<Watcher>,
+    tx: mpsc::Sender<Ev>,
+    missing: Arc<AtomicBool>,
+}
+
+impl Watching {
+    /// Whether the vault folder is there. Notices when it goes away and when
+    /// it comes back; on return, watches it again and rereads everything.
+    fn check(&mut self, b: &mut Bridge) -> bool {
+        let present = b.opts.root.is_dir();
+        let was_missing = self.missing.load(Ordering::Relaxed);
+        if !present && !was_missing {
+            tracing::warn!(vault = %b.opts.root.display(), "vault: the folder is gone; nothing is read, written or deleted until it is back");
+            self.missing.store(true, Ordering::Relaxed);
+            self.watcher = None;
+        } else if present && was_missing {
+            match watch(&b.opts, self.tx.clone()) {
+                Ok(w) => {
+                    tracing::info!(vault = %b.opts.root.display(), "vault: the folder is back");
+                    self.watcher = Some(w);
+                    self.missing.store(false, Ordering::Relaxed);
+                    b.mark_all_dirty();
+                }
+                // Mounted but not readable yet; try again on the next round.
+                Err(e) => {
+                    tracing::warn!(error = %e, "vault: the folder is back but cannot be watched yet");
+                    return false;
+                }
+            }
+        }
+        present
+    }
+}
 
 fn watch(opts: &Options, tx: mpsc::Sender<Ev>) -> Result<Watcher, String> {
     let mut debouncer = new_debouncer(
@@ -362,7 +416,12 @@ fn watch(opts: &Options, tx: mpsc::Sender<Ev>) -> Result<Watcher, String> {
 }
 
 /// The event loop. Replies to `flushes` once nothing is pending.
-fn run(mut b: Bridge, rx: mpsc::Receiver<Ev>, mut flushes: Vec<mpsc::Sender<()>>) {
+fn run(
+    mut b: Bridge,
+    rx: mpsc::Receiver<Ev>,
+    mut flushes: Vec<mpsc::Sender<()>>,
+    mut watching: Watching,
+) {
     let mut stopping = false;
     // Rounds spent on a flush or stop, so a file that cannot be written
     // (retried every round) does not hold it up for ever.
@@ -373,6 +432,8 @@ fn run(mut b: Bridge, rx: mpsc::Receiver<Ev>, mut flushes: Vec<mpsc::Sender<()>>
             Duration::from_secs(5) // waiting for acks
         } else if force {
             b.forced_wait()
+        } else if watching.missing.load(Ordering::Relaxed) {
+            Duration::from_millis(500) // look for the folder twice a second
         } else {
             b.next_due()
                 .map(|t| t.saturating_duration_since(Instant::now()))
@@ -417,12 +478,18 @@ fn run(mut b: Bridge, rx: mpsc::Receiver<Ev>, mut flushes: Vec<mpsc::Sender<()>>
             }
         }
         let force = !flushes.is_empty() || stopping;
-        b.process_dirty(force);
-        b.process_deletes();
-        b.process_writes(force);
+        // A folder that is gone reads as every file deleted, and writing
+        // would recreate it on the wrong disk. Wait for it instead; edits
+        // from other devices are written once it is back.
+        let present = watching.check(&mut b);
+        if present {
+            b.process_dirty(force);
+            b.process_deletes();
+            b.process_writes(force);
+        }
         b.record();
         forced_rounds = if force { forced_rounds + 1 } else { 0 };
-        if b.idle() || forced_rounds > 100 {
+        if !present || b.idle() || forced_rounds > 100 {
             for reply in flushes.drain(..) {
                 let _ = reply.send(());
             }

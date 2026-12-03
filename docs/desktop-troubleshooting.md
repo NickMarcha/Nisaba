@@ -1,44 +1,60 @@
 # Desktop App Troubleshooting
 
-For structured logging across server, web, and desktop, see [logging.md](logging.md).
+For log locations, see [logging.md](logging.md). For how the app is put together, see the Desktop section of [architecture.md](architecture.md#desktop).
+
+## Where the app keeps its data
+
+Nothing but your notes goes in the vault folder. The app's own data is in its data folder:
+
+| Build | Data folder |
+|---|---|
+| Windows, installed | `%APPDATA%\dev.nisaba\` (window storage in `%LOCALAPPDATA%\dev.nisaba\`) |
+| Windows, portable | `data\` next to `Nisaba.exe`, window storage included |
+| Linux | `~/.local/share/dev.nisaba/` |
+| macOS | `~/Library/Application Support/dev.nisaba/` |
+
+Inside it:
+
+```
+settings.json             recent vaults, newest first; the first opens on launch
+nisaba.log
+vaults/<key>/             one folder per vault; <key> comes from the vault's path
+  vault.json              which folder this is
+  upstream.json           the sync server's address and token, if set
+  main/workspace.db       the documents and their history
+```
+
+Deleting a `vaults/<key>/` folder while the app is closed loses that vault's history and its link to a sync server, not your notes: the next open reads the files again. A portable copy is a folder you can move to a USB drive with the notes.
 
 ## Window never opens
 
-### 1. Port 1420 in use
+1. **WebView2 (Windows).** The window needs the WebView2 runtime, which Windows 11 has. If it is missing or broken, install it from https://developer.microsoft.com/en-us/microsoft-edge/webview2/ or with `winget install Microsoft.EdgeWebView2Runtime`.
+2. **Another copy is running.** Only one copy runs at a time; a second launch brings the first window forward. Check the taskbar and Task Manager for `nisaba-desktop.exe` or `Nisaba.exe`.
+3. **Check the log** (`nisaba.log`, above) for the error.
 
-If you see `Error: Port 1420 is already in use`, a previous Vite process is still running.
+## "The folder cannot be found"
 
-**Fix:** Kill the process, then run again:
+The last vault is on a drive that is not connected, or was moved or renamed. Connect the drive and choose Try again, or choose another folder. The app never creates a missing vault folder, and a vault folder that disappears while the app runs (an unplugged drive) deletes nothing: the app shows a notice and writes your changes when the folder is back.
 
-```powershell
-# Find process using port 1420
-netstat -ano | findstr :1420
-
-# Kill it (replace PID with the number from the output)
-taskkill /PID <PID> /F
-```
-
-### 2. Try running from the desktop app directory
+## Development
 
 ```bash
-npm run dev:desktop:direct
+npm run dev:desktop                     # web client dev server on port 5173, in the Tauri window
+cd apps/desktop/src-tauri && cargo test # includes tests/embedded.rs: the server as the app starts it
+npm run test:desktop                    # web end-to-end tests against that server
 ```
 
-This runs Tauri from `apps/desktop` directly instead of via the workspace.
+`npm run dev:desktop` needs port 5173 free (`strictPort` in `apps/web/vite.config.ts`); stop any other `npm run dev:web` first.
 
-### 3. WebView2 (Windows)
+On Windows, `apps/desktop/tests/smoke-windows.mjs` drives the real window. It copies the built exe into a temp folder as a portable copy, so it does not touch your settings, starts it with WebView2's DevTools port open and drives it with `playwright-core`:
 
-Tauri on Windows requires the WebView2 runtime. If the window never appears, install or repair it:
+```bash
+cd apps/desktop
+npx tauri build --debug --no-bundle
+npm run test:smoke
+```
 
-- Download: https://developer.microsoft.com/en-us/microsoft-edge/webview2/
-- Or run: `winget install Microsoft.EdgeWebView2Runtime`
-
-### 4. Run the built app manually
-
-1. Start Vite in one terminal: `cd apps/desktop && npm run dev`
-2. In another terminal, run the built exe: `apps\desktop\src-tauri\target\debug\nisaba-desktop.exe`
-
-If the window opens, the issue is with the dev script flow. If it still doesn't open, the issue may be WebView2 or the app itself.
+To inspect a release build the same way, start it with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222` and open `http://127.0.0.1:9222` in Edge.
 
 ## Icon looks cut off or shifted in taskbar/title bar (Windows)
 
@@ -55,7 +71,3 @@ The icon is generated from `apps/desktop/src-tauri/icons/app-icon.svg`. If it ap
    - Close the app and unpin from taskbar if pinned
    - In Task Manager, end `explorer.exe`, then File → Run new task → `explorer`
    - Or run `ie4uinit.exe -show` to refresh
-
-## Sync server: "broadcast failed to sent sync message"
-
-When clients disconnect, the sync server may log `broadcast failed to sent sync message`. This comes from the yrs-axum crate when it tries to send to a closed WebSocket. It is harmless and can be ignored. Sync continues to work for connected clients.

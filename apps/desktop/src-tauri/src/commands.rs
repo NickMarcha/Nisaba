@@ -1,433 +1,385 @@
-use std::fs;
-use std::io::Write;
-use std::path::Path;
-use tauri::{command, AppHandle, Manager};
-use walkdir::WalkDir;
+//! The IPC commands, and the state behind them: which vault is open and the
+//! server running on it.
+//!
+//! The window calls these and nothing else (see `capabilities/default.json`):
+//! read the state, choose and open a vault, set the remote server, update the
+//! app. Notes never pass through IPC; the web client talks to the local
+//! server as it would to any server.
 
-use crate::indexer;
-use crate::schema;
-use crate::watcher;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-#[derive(serde::Serialize)]
-pub struct IndexedBlock {
-    pub id: String,
-    pub file_path: String,
-    pub block_index: i32,
-    pub block_type: Option<String>,
-    pub content: String,
-    pub properties: Option<String>,
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State};
+use tokio::sync::Mutex;
+
+use crate::local::{self, Local, StartError, Upstream};
+use crate::places::{vault_key, Places, Settings};
+
+pub struct Desktop {
+    places: Places,
+    extra_origins: Vec<String>,
+    inner: Arc<Mutex<Inner>>,
 }
 
-#[derive(serde::Serialize)]
-pub struct IndexedLink {
-    pub source_file: String,
-    pub target: String,
-    /// Present for frontmatter relations (e.g. "assignee"); null for body wikilinks.
-    pub relation_key: Option<String>,
+#[derive(Default)]
+struct Inner {
+    settings: Settings,
+    /// The vault the window shows, or tried to open.
+    vault: Option<String>,
+    running: Option<Local>,
+    problem: Option<StartError>,
 }
 
-/// Append a log line from the frontend. Log file: app_log_dir/nisaba-desktop.log
-#[command]
-pub fn log_from_frontend(app: AppHandle, line: String) -> Result<(), String> {
-    let dir = app.path().app_log_dir().map_err(|e| e.to_string())?;
-    let path = dir.join("nisaba-desktop.log");
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
-    writeln!(f, "{}", line).map_err(|e| e.to_string())?;
-    Ok(())
+/// What the window needs to know, from `desktop_state` and every command
+/// that changes it.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct View {
+    pub vault: Option<String>,
+    pub server: Option<ServerView>,
+    pub problem: Option<ProblemView>,
+    pub recent: Vec<RecentView>,
+    pub upstream: Option<UpstreamView>,
+    pub portable: bool,
+    pub version: String,
 }
 
-#[command]
-pub fn open_vault(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
-) -> Result<Option<String>, String> {
-    let Some(dir) = rfd::FileDialog::new().pick_folder() else {
-        return Ok(None);
-    };
-    vault.set(&dir)?;
-    Ok(Some(dir.to_string_lossy().into_owned()))
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerView {
+    pub http: String,
+    pub ws: String,
+    pub token: String,
+    pub workspace: String,
+    /// Name for the window's storage (IndexedDB, index): per vault, since
+    /// the port changes on every start.
+    pub store: String,
 }
 
-#[command]
-pub fn list_vault_files(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
-    vault_path: String,
-) -> Result<Vec<String>, String> {
-    crate::vault_guard::check(&vault, &vault_path)?;
-    let path = Path::new(&vault_path);
-    if !path.is_dir() {
-        return Err("Path is not a directory".into());
-    }
-    let mut files = Vec::new();
-    for entry in WalkDir::new(path)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if entry.file_type().is_file() {
-            let p = entry.path();
-            if p.extension().map_or(false, |e| e == "md") {
-                files.push(p.to_string_lossy().into_owned());
-            }
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProblemView {
+    /// `missing` for a folder that cannot be found, `failed` otherwise.
+    pub kind: &'static str,
+    pub message: String,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentView {
+    pub path: String,
+    pub name: String,
+    pub available: bool,
+}
+
+/// The remote server, without its token.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamView {
+    pub url: String,
+    pub has_token: bool,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateView {
+    pub version: String,
+    pub current: String,
+}
+
+fn folder_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
+impl Desktop {
+    pub fn new(places: Places, extra_origins: Vec<String>) -> Desktop {
+        let settings = places.load_settings();
+        Desktop {
+            places,
+            extra_origins,
+            inner: Arc::new(Mutex::new(Inner {
+                settings,
+                ..Inner::default()
+            })),
         }
     }
-    files.sort();
-    Ok(files)
+
+    /// Open the last vault in the background. Commands wait until it is done.
+    pub fn open_last(&self, app: AppHandle) {
+        let Ok(mut guard) = self.inner.clone().try_lock_owned() else {
+            return;
+        };
+        let places = self.places.clone();
+        let extra = self.extra_origins.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(last) = guard.settings.last().map(str::to_string) {
+                open(&places, &extra, &mut guard, last).await;
+                set_title(&app, &guard);
+            }
+        });
+    }
+
+    fn view(&self, inner: &Inner) -> View {
+        let server = inner.running.as_ref().map(|l| ServerView {
+            http: l.http(),
+            ws: l.ws(),
+            token: l.token.clone(),
+            workspace: local::WORKSPACE.into(),
+            store: format!(
+                "desktop:{}",
+                vault_key(inner.vault.as_deref().unwrap_or(""))
+            ),
+        });
+        let upstream = inner
+            .vault
+            .as_deref()
+            .and_then(|v| self.places.load_upstream(v))
+            .map(|u| UpstreamView {
+                url: u.url,
+                has_token: u.token.is_some(),
+            });
+        View {
+            vault: inner.vault.clone(),
+            server,
+            problem: inner.problem.as_ref().map(|p| match p {
+                StartError::Missing(path) => ProblemView {
+                    kind: "missing",
+                    message: format!(
+                        "The vault folder {} cannot be found. If it is on a removable drive or a network share, connect it and try again.",
+                        path.display()
+                    ),
+                },
+                StartError::Other(e) => ProblemView {
+                    kind: "failed",
+                    message: format!("The vault could not be opened: {e}"),
+                },
+            }),
+            recent: inner
+                .settings
+                .recent
+                .iter()
+                .map(|p| RecentView {
+                    path: p.clone(),
+                    name: folder_name(p),
+                    available: Path::new(p).is_dir(),
+                })
+                .collect(),
+            upstream,
+            portable: self.places.portable,
+            version: env!("CARGO_PKG_VERSION").into(),
+        }
+    }
+
+    /// Stop the server, writing out what is pending.
+    pub async fn shutdown(&self) {
+        let mut inner = self.inner.lock().await;
+        if let Some(l) = inner.running.take() {
+            l.stop().await;
+        }
+    }
 }
 
-#[command]
-pub fn read_file(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
+/// Stop the running server, if any, and start one on `vault`.
+async fn open(places: &Places, extra: &[String], inner: &mut Inner, vault: String) {
+    if let Some(l) = inner.running.take() {
+        l.stop().await;
+    }
+    inner.vault = Some(vault.clone());
+    inner.problem = None;
+    let opts = local::Options {
+        vault: PathBuf::from(&vault),
+        data: places.vault_data(&vault),
+        upstream: places.load_upstream(&vault),
+        extra_origins: extra.to_vec(),
+    };
+    match local::start(opts).await {
+        Ok(l) => {
+            tracing::info!(vault = %vault, addr = %l.server.addr, "vault open");
+            inner.running = Some(l);
+            places.describe_vault(&vault);
+            inner.settings.opened(&vault);
+            if let Err(e) = places.save_settings(&inner.settings) {
+                tracing::warn!(error = %e, "could not save the settings");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(vault = %vault, error = %e, "vault not opened");
+            inner.problem = Some(e);
+        }
+    }
+}
+
+fn set_title(app: &AppHandle, inner: &Inner) {
+    let title = match &inner.vault {
+        Some(v) => format!("{} - Nisaba", folder_name(v)),
+        None => "Nisaba".into(),
+    };
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_title(&title);
+    }
+}
+
+/// The current state. Waits while a vault is being opened.
+#[tauri::command]
+pub async fn desktop_state(desktop: State<'_, Desktop>) -> Result<View, String> {
+    let inner = desktop.inner.lock().await;
+    Ok(desktop.view(&inner))
+}
+
+/// The folder picker. None when cancelled.
+#[tauri::command]
+pub async fn choose_folder(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose a vault folder")
+        .pick_folder(move |f| {
+            let _ = tx.send(f);
+        });
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    match picked {
+        None => Ok(None),
+        Some(p) => {
+            let path = p.into_path().map_err(|e| e.to_string())?;
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+/// Open a vault folder, stopping the server on the one open now.
+#[tauri::command]
+pub async fn open_vault(
+    app: AppHandle,
+    desktop: State<'_, Desktop>,
     path: String,
-) -> Result<String, String> {
-    crate::vault_guard::check(&vault, &path)?;
-    let p = Path::new(&path);
-    if !p.is_file() {
-        return Err("Path is not a file".into());
+) -> Result<View, String> {
+    let dir = PathBuf::from(path.trim());
+    if !dir.is_dir() {
+        return Err(format!("{} is not a folder.", dir.display()));
     }
-    fs::read_to_string(p).map_err(|e| e.to_string())
+    let canonical = local::canonical(&dir).map_err(|e| e.to_string())?;
+    let mut inner = desktop.inner.lock().await;
+    open(
+        &desktop.places,
+        &desktop.extra_origins,
+        &mut inner,
+        canonical.display().to_string(),
+    )
+    .await;
+    set_title(&app, &inner);
+    Ok(desktop.view(&inner))
 }
 
-#[command]
-pub fn write_file(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
-    path: String,
-    content: String,
-) -> Result<(), String> {
-    crate::vault_guard::check(&vault, &path)?;
-    let p = Path::new(&path);
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+/// Try the current vault again, for a drive that was connected meanwhile.
+#[tauri::command]
+pub async fn retry_vault(app: AppHandle, desktop: State<'_, Desktop>) -> Result<View, String> {
+    let mut inner = desktop.inner.lock().await;
+    let vault = inner
+        .vault
+        .clone()
+        .or_else(|| inner.settings.last().map(str::to_string));
+    if let Some(v) = vault {
+        open(&desktop.places, &desktop.extra_origins, &mut inner, v).await;
+        set_title(&app, &inner);
     }
-    fs::write(p, content).map_err(|e| e.to_string())
+    Ok(desktop.view(&inner))
 }
 
-#[command]
-pub fn rename_file(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
-    old_path: String,
-    new_path: String,
-) -> Result<(), String> {
-    crate::vault_guard::check(&vault, &old_path)?;
-    crate::vault_guard::check(&vault, &new_path)?;
-    let old_p = Path::new(&old_path);
-    let new_p = Path::new(&new_path);
-    if !old_p.is_file() {
-        return Err("Source file does not exist".into());
-    }
-    if new_p.exists() {
-        return Err("Target file already exists".into());
-    }
-    if let Some(parent) = new_p.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    fs::rename(old_p, new_p).map_err(|e| e.to_string())
+/// Remove a folder from the recent list. Its data folder is kept.
+#[tauri::command]
+pub async fn forget_vault(desktop: State<'_, Desktop>, path: String) -> Result<View, String> {
+    let mut inner = desktop.inner.lock().await;
+    inner.settings.forget(&path);
+    desktop.places.save_settings(&inner.settings)?;
+    Ok(desktop.view(&inner))
 }
 
-#[command]
-pub fn index_vault(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
-    vault_path: String,
-) -> Result<(), String> {
-    crate::vault_guard::check(&vault, &vault_path)?;
-    indexer::index_vault(Path::new(&vault_path)).map(|_| ())
-}
-
-#[command]
-pub fn load_schemas(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
-    vault_path: String,
-) -> Result<std::collections::HashMap<String, schema::Schema>, String> {
-    crate::vault_guard::check(&vault, &vault_path)?;
-    Ok(schema::load_schemas(Path::new(&vault_path)))
-}
-
-#[command]
-pub fn load_view_config(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
-    vault_path: String,
-) -> Result<Option<String>, String> {
-    crate::vault_guard::check(&vault, &vault_path)?;
-    let path = Path::new(&vault_path).join(".nisaba").join("views.json");
-    if path.exists() {
-        fs::read_to_string(&path)
-            .map(Some)
-            .map_err(|e| e.to_string())
+/// Set or clear the remote server for the open vault, and restart the local
+/// server with it. `token`: None keeps the stored one, an empty string
+/// removes it.
+#[tauri::command]
+pub async fn set_upstream(
+    desktop: State<'_, Desktop>,
+    url: String,
+    token: Option<String>,
+) -> Result<View, String> {
+    let mut inner = desktop.inner.lock().await;
+    let vault = inner.vault.clone().ok_or("No vault is open.")?;
+    let upstream = if url.trim().is_empty() {
+        None
     } else {
-        Ok(None)
+        let url = local::upstream_url(&url)?;
+        let old = desktop.places.load_upstream(&vault);
+        let token = match token.map(|t| t.trim().to_string()) {
+            None => old.and_then(|o| o.token),
+            Some(t) if t.is_empty() => None,
+            Some(t) => Some(t),
+        };
+        Some(Upstream { url, token })
+    };
+    desktop.places.save_upstream(&vault, upstream.as_ref())?;
+    open(&desktop.places, &desktop.extra_origins, &mut inner, vault).await;
+    Ok(desktop.view(&inner))
+}
+
+/// Only the Windows installer build and the AppImage update themselves. The
+/// portable zip carries a `.portable` marker; the AUR, deb and rpm packages
+/// are updated by the package manager.
+fn updater_supported() -> bool {
+    if cfg!(debug_assertions) || crate::places::portable_dir().is_some() {
+        return false;
     }
-}
-
-#[command]
-pub fn save_view_config(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
-    vault_path: String,
-    config_json: String,
-) -> Result<(), String> {
-    crate::vault_guard::check(&vault, &vault_path)?;
-    let nisaba_dir = Path::new(&vault_path).join(".nisaba");
-    fs::create_dir_all(&nisaba_dir).map_err(|e| e.to_string())?;
-    let path = nisaba_dir.join("views.json");
-    fs::write(&path, config_json).map_err(|e| e.to_string())
-}
-
-#[command]
-pub fn update_block_property(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
-    file_path: String,
-    key: String,
-    value: String,
-) -> Result<(), String> {
-    crate::vault_guard::check(&vault, &file_path)?;
-    let content = fs::read_to_string(&file_path).map_err(|e| e.to_string())?;
-    let (fm_str, body) = if content.trim_start().starts_with("---") {
-        let rest = &content[content.find("---").unwrap() + 3..];
-        let end = rest.find("\n---").ok_or("malformed frontmatter")?;
-        let fm_str = rest[..end].trim();
-        let body = rest[end + 4..].trim_start();
-        (fm_str.to_string(), body.to_string())
-    } else {
-        return Err("No frontmatter found".into());
-    };
-
-    let mut fm: serde_yaml::Value = serde_yaml::from_str(&fm_str).map_err(|e| e.to_string())?;
-    let map = fm.as_mapping_mut().ok_or("Frontmatter is not a mapping")?;
-
-    let value_yaml: serde_yaml::Value = if value.starts_with('[') {
-        serde_yaml::from_str(&value).map_err(|e| e.to_string())?
-    } else if value == "true" || value == "false" {
-        serde_yaml::Value::Bool(value == "true")
-    } else if value.parse::<i64>().is_ok() {
-        serde_yaml::Value::Number(serde_yaml::Number::from(value.parse::<i64>().unwrap()))
-    } else if value.parse::<f64>().is_ok() {
-        serde_yaml::Value::Number(serde_yaml::Number::from(value.parse::<f64>().unwrap()))
-    } else {
-        serde_yaml::Value::String(value)
-    };
-
-    map.insert(serde_yaml::Value::String(key.clone()), value_yaml);
-
-    let new_fm = serde_yaml::to_string(&fm).map_err(|e| e.to_string())?;
-    let full_content = format!("---\n{}---\n{}", new_fm.trim(), body);
-    fs::write(&file_path, full_content).map_err(|e| e.to_string())
-}
-
-#[command]
-pub fn query_blocks(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
-    vault_path: String,
-    block_type: Option<String>,
-) -> Result<Vec<IndexedBlock>, String> {
-    crate::vault_guard::check(&vault, &vault_path)?;
-    let db_path = Path::new(&vault_path).join("index.db");
-    if !db_path.exists() {
-        return Ok(Vec::new());
+    if cfg!(target_os = "windows") {
+        return true;
     }
-    let conn = rusqlite::Connection::open(&db_path).map_err(|e| e.to_string())?;
-    let blocks: Vec<IndexedBlock> = match block_type {
-        Some(t) => conn
-            .prepare("SELECT id, file_path, block_index, type, content, properties FROM blocks WHERE type = ?1 ORDER BY file_path, block_index")
-            .map_err(|e| e.to_string())?
-            .query_map(rusqlite::params![t], |row| {
-                Ok(IndexedBlock {
-                    id: row.get(0)?,
-                    file_path: row.get(1)?,
-                    block_index: row.get(2)?,
-                    block_type: row.get(3)?,
-                    content: row.get(4)?,
-                    properties: row.get(5)?,
-                })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?,
-        None => conn
-            .prepare("SELECT id, file_path, block_index, type, content, properties FROM blocks ORDER BY file_path, block_index")
-            .map_err(|e| e.to_string())?
-            .query_map([], |row| {
-                Ok(IndexedBlock {
-                    id: row.get(0)?,
-                    file_path: row.get(1)?,
-                    block_index: row.get(2)?,
-                    block_type: row.get(3)?,
-                    content: row.get(4)?,
-                    properties: row.get(5)?,
-                })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?,
-    };
-    Ok(blocks)
-}
-
-#[command]
-pub fn watch_vault(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
-    app: tauri::AppHandle,
-    vault_path: String,
-    state: tauri::State<'_, crate::VaultWatcherState>,
-) -> Result<(), String> {
-    crate::vault_guard::check(&vault, &vault_path)?;
-    watcher::watch_vault(app, Path::new(&vault_path), state.stop_tx.clone())
-}
-
-#[command]
-pub fn query_links(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
-    vault_path: String,
-    source_file: Option<String>,
-    target: Option<String>,
-) -> Result<Vec<IndexedLink>, String> {
-    crate::vault_guard::check(&vault, &vault_path)?;
-    let db_path = Path::new(&vault_path).join("index.db");
-    if !db_path.exists() {
-        return Ok(Vec::new());
+    if cfg!(target_os = "linux") {
+        return std::env::var_os("APPIMAGE").is_some();
     }
-    let conn = rusqlite::Connection::open(&db_path).map_err(|e| e.to_string())?;
-
-    let mut links = Vec::new();
-
-    // Body wikilinks
-    let link_rows: Vec<IndexedLink> = match (&source_file, &target) {
-        (Some(s), None) => conn
-            .prepare("SELECT source_file, target FROM links WHERE source_file = ?1")
-            .map_err(|e| e.to_string())?
-            .query_map(rusqlite::params![s], |row| {
-                Ok(IndexedLink {
-                    source_file: row.get(0)?,
-                    target: row.get(1)?,
-                    relation_key: None,
-                })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?,
-        (None, Some(t)) => conn
-            .prepare("SELECT source_file, target FROM links WHERE target = ?1")
-            .map_err(|e| e.to_string())?
-            .query_map(rusqlite::params![t], |row| {
-                Ok(IndexedLink {
-                    source_file: row.get(0)?,
-                    target: row.get(1)?,
-                    relation_key: None,
-                })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?,
-        (Some(s), Some(t)) => conn
-            .prepare("SELECT source_file, target FROM links WHERE source_file = ?1 AND target = ?2")
-            .map_err(|e| e.to_string())?
-            .query_map(rusqlite::params![s, t], |row| {
-                Ok(IndexedLink {
-                    source_file: row.get(0)?,
-                    target: row.get(1)?,
-                    relation_key: None,
-                })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?,
-        (None, None) => conn
-            .prepare("SELECT source_file, target FROM links")
-            .map_err(|e| e.to_string())?
-            .query_map([], |row| {
-                Ok(IndexedLink {
-                    source_file: row.get(0)?,
-                    target: row.get(1)?,
-                    relation_key: None,
-                })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?,
-    };
-    links.extend(link_rows);
-
-    // Frontmatter relations
-    let rel_rows: Vec<IndexedLink> = match (&source_file, &target) {
-        (Some(s), None) => conn
-            .prepare("SELECT source_file, relation_key, target FROM relations WHERE source_file = ?1")
-            .map_err(|e| e.to_string())?
-            .query_map(rusqlite::params![s], |row| {
-                Ok(IndexedLink {
-                    source_file: row.get(0)?,
-                    target: row.get(2)?,
-                    relation_key: row.get(1)?,
-                })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?,
-        (None, Some(t)) => conn
-            .prepare("SELECT source_file, relation_key, target FROM relations WHERE target = ?1")
-            .map_err(|e| e.to_string())?
-            .query_map(rusqlite::params![t], |row| {
-                Ok(IndexedLink {
-                    source_file: row.get(0)?,
-                    target: row.get(2)?,
-                    relation_key: row.get(1)?,
-                })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?,
-        (Some(s), Some(t)) => conn
-            .prepare("SELECT source_file, relation_key, target FROM relations WHERE source_file = ?1 AND target = ?2")
-            .map_err(|e| e.to_string())?
-            .query_map(rusqlite::params![s, t], |row| {
-                Ok(IndexedLink {
-                    source_file: row.get(0)?,
-                    target: row.get(2)?,
-                    relation_key: row.get(1)?,
-                })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?,
-        (None, None) => conn
-            .prepare("SELECT source_file, relation_key, target FROM relations")
-            .map_err(|e| e.to_string())?
-            .query_map([], |row| {
-                Ok(IndexedLink {
-                    source_file: row.get(0)?,
-                    target: row.get(2)?,
-                    relation_key: row.get(1)?,
-                })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?,
-    };
-    links.extend(rel_rows);
-
-    Ok(links)
+    false
 }
 
-#[command]
-pub fn query_files(
-    vault: tauri::State<'_, crate::vault_guard::VaultRoot>,
-    vault_path: String,
-) -> Result<Vec<String>, String> {
-    crate::vault_guard::check(&vault, &vault_path)?;
-    let db_path = Path::new(&vault_path).join("index.db");
-    if !db_path.exists() {
-        return Ok(Vec::new());
+/// A newer release on GitHub, if this build updates itself and there is one.
+#[tauri::command]
+pub async fn check_update(app: AppHandle) -> Result<Option<UpdateView>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    if !updater_supported() {
+        return Ok(None);
     }
-    let conn = rusqlite::Connection::open(&db_path).map_err(|e| e.to_string())?;
-    let paths: Vec<String> = conn
-        .prepare("SELECT path FROM files ORDER BY path")
+    let update = app
+        .updater()
         .map_err(|e| e.to_string())?
-        .query_map([], |row| row.get(0))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
+        .check()
+        .await
         .map_err(|e| e.to_string())?;
-    Ok(paths)
+    Ok(update.map(|u| UpdateView {
+        version: u.version,
+        current: u.current_version,
+    }))
+}
+
+/// Download and install the update, stop the server, restart the app.
+#[tauri::command]
+pub async fn install_update(app: AppHandle, desktop: State<'_, Desktop>) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
+    if !updater_supported() {
+        return Err("This copy of Nisaba does not update itself.".into());
+    }
+    let update = app
+        .updater()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("There is no update.")?;
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| e.to_string())?;
+    desktop.shutdown().await;
+    app.restart();
 }

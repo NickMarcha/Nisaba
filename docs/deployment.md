@@ -1,6 +1,6 @@
 # Deployment and releases
 
-This covers the March 2026 prototype as it ships today: the sync server with the web client, and the desktop app. The rebuild in [Architecture](architecture.md) will reuse the same pipeline.
+This covers what ships: the sync server (`crates/nisaba-server`) with the web client, and the desktop app (`apps/desktop`), which runs the same server inside it. See [Architecture](architecture.md) for how they fit together.
 
 ## What gets built
 
@@ -15,7 +15,12 @@ This covers the March 2026 prototype as it ships today: the sync server with the
 | Linux `.deb` and `.rpm` | `release.yml` | Tag | Package manager |
 | AUR `nisaba-bin` | `release.yml` | Tag | `paru -Syu` / `yay -Syu` |
 
-`ci.yml` builds the web client, tests the server and checks the desktop Rust code on every push and pull request.
+`ci.yml` runs on every push and pull request:
+
+- **Web client:** builds it and runs the browser end-to-end tests against the server.
+- **Core library** and **Sync server:** fmt, tests and clippy.
+- **Desktop (Linux):** builds the page, then fmt, clippy and tests for the desktop crate (including `tests/embedded.rs`, which starts the server the way the app does), then the same browser tests against that server (`npm run test:desktop`).
+- **Desktop (Windows):** `cargo check` of the desktop crate.
 
 ## Access token
 
@@ -25,10 +30,8 @@ The server requires `NISABA_TOKEN` on `/api` and `/sync`. Anyone with the token 
 openssl rand -hex 32
 ```
 
-Clients put the token in the server address:
-
 - **Web client:** open `https://<server>/#token=<token>` once. The page stores it and removes it from the address bar.
-- **Desktop app:** enter `https://<server>?token=<token>` in the sync field.
+- **Desktop app:** open Settings, and under "Sync with a server" enter `https://<server>` and the token in their own fields. The app keeps the token in a file in its data folder that only your user can read (see [Architecture](architecture.md#desktop)). An address with `?token=` in it is refused, so the token does not end up in logs.
 
 Without `NISABA_TOKEN` the server logs a warning and accepts everyone. Only do that on a machine nobody else can reach.
 
@@ -121,12 +124,14 @@ git push && git push origin v0.1.0
 
 1. Checks that the tag matches the app version.
 2. Creates a draft release.
-3. Builds Linux on Ubuntu 22.04 (for older glibc) and Windows, signing the updater files.
+3. Builds Linux on Ubuntu 22.04 (for older glibc) and Windows, signing the updater files. The window's page is the web client, so each build first compiles `crates/nisaba-core` to WebAssembly (the wasm32 target and the `wasm-bindgen` version from `crates/nisaba-core/Cargo.lock`), then `tauri build` runs `npm run build -w @nisaba/web`.
 4. Adds the portable zip.
 5. Publishes the release.
 6. Pushes the new `PKGBUILD` to the AUR.
 
 `server-image.yml` builds `:latest` and `:X.Y.Z` from the same tag.
+
+To try the installers locally, run `npm run build:desktop`. Without `TAURI_SIGNING_PRIVATE_KEY` it builds the MSI and NSIS installers and then stops at signing the updater files, which is expected. `npx tauri build --no-bundle` (in `apps/desktop`) builds only the exe.
 
 Installed copies find updates through `releases/latest/download/latest.json`, which only points at published releases. Drafts are invisible to the updater until `release.yml` publishes them.
 

@@ -2,6 +2,8 @@
 //
 //   npm run test:e2e -w @nisaba/web            build the server and the web client, run everything
 //   SKIP_BUILD=1 node tests/run.ts M A         only some sections (setup always runs)
+//   node tests/run.ts --desktop                the server as the desktop app runs it (apps/desktop/src-tauri/examples/serve.rs),
+//                                              with the page on another origin like the app's window (npm run test:desktop)
 //   BROWSER=chrome node tests/run.ts           a Playwright channel (default: msedge on Windows, chrome elsewhere);
 //                                              CHROME_PATH=/path/to/chrome for an executable. See launchBrowser().
 //
@@ -15,6 +17,7 @@
 //   I  offline index: search, backlinks, updates from the browser and from disk
 //   W  schemas and views: properties form, table, kanban, calendar, saved view files, offline
 //   T  one writing tab per browser
+//   S  settings: vault status, held-back mass deletes restored and confirmed from the UI
 //   P  2,000-row table: first sync, index build, render time
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,6 +30,7 @@ import { Vault } from '../src/sync/vault.ts';
 import { readProps, type Props } from '../src/sync/docmodel.ts';
 import { planList, type ListEntry } from '../src/sync/order.ts';
 import {
+  DESKTOP_CRATE,
   SERVER_CRATE,
   WEB_DIR,
   Server,
@@ -43,14 +47,17 @@ import {
   waitFor,
 } from './harness.ts';
 
-const only = process.argv.slice(2).join('');
+const args = process.argv.slice(2);
+const DESKTOP = args.includes('--desktop');
+const only = args.filter((a) => !a.startsWith('--')).join('');
 const want = (s: string) => !only || only.includes(s);
 const TOKEN = 'e2e-token';
 const t0 = performance.now();
 
 if (!process.env.SKIP_BUILD) {
   console.log('building nisaba-server and the web client...');
-  await run('cargo', ['build', '--locked'], SERVER_CRATE);
+  if (DESKTOP) await run('cargo', ['build', '--locked', '--example', 'serve'], DESKTOP_CRATE);
+  else await run('cargo', ['build', '--locked'], SERVER_CRATE);
   await run('npm', ['run', 'build'], WEB_DIR);
 }
 
@@ -134,7 +141,7 @@ fs.writeFileSync(
   '---\ntype: topic\nstatus: to stream\npriority: 1\n---\n# Obsidian bases\n\nCompare with [[Why Notion]].\n',
 );
 
-const server = new Server({ port: await freePort(), token: TOKEN, dataDir: path.join(TMP, 'data'), vaultDir: VAULT, webDir: path.join(WEB_DIR, 'dist') });
+const server = new Server({ port: await freePort(), token: TOKEN, dataDir: path.join(TMP, 'data'), vaultDir: VAULT, webDir: path.join(WEB_DIR, 'dist'), desktop: DESKTOP });
 let browser: Browser | null = null;
 let exitCode = 1;
 
@@ -143,7 +150,7 @@ const idInFile = (rel: string) => readIfExists(fileAt(rel))?.match(/^id: (\S+)$/
 
 /** A Node sync client, as the browser runs it, with in-memory storage. */
 async function nodeClient(): Promise<{ client: SyncClient; vault: Vault }> {
-  const client = new SyncClient({ url: `${server.ws}/sync`, token: TOKEN, workspace: 'main', storage: new MemoryStorage() });
+  const client = new SyncClient({ url: `${server.ws}/sync`, token: server.token, workspace: 'main', storage: new MemoryStorage() });
   await client.start();
   client.connect();
   if ((await waitFor(() => client.status === 'online', 10_000)) === false) throw new Error(`node client did not connect: ${client.status}`);
@@ -329,10 +336,10 @@ try {
   }
 
   // ---------- browser ----------
-  const needBrowser = ['A', 'B', 'C', 'V', 'D', 'I', 'W', 'T', 'P'].some(want);
+  const needBrowser = ['A', 'B', 'C', 'V', 'D', 'I', 'W', 'T', 'S', 'P'].some(want);
   if (needBrowser) {
     browser = await launchBrowser();
-    const newContext = async (name: string, token = TOKEN) => {
+    const newContext = async (name: string, token = server.token) => {
       const ctx = await browser!.newContext();
       await ctx.addInitScript(
         ([url, n]) => {
@@ -353,7 +360,7 @@ try {
     async function open(ctx: BrowserContext, id: string, name: string, expectReady = true) {
       const page = await ctx.newPage();
       attach(page, name);
-      await page.goto(`${server.http}/#note=${id}`);
+      await page.goto(`${server.page}/#note=${id}`);
       if (expectReady) {
         await page.waitForFunction(
           (id) => {
@@ -539,7 +546,7 @@ try {
       const bad = await newContext('Intruder', 'wrong-token');
       const pb = await bad.newPage();
       attach(pb, 'Intruder');
-      await pb.goto(`${server.http}/`);
+      await pb.goto(`${server.page}/`);
       const refused = await waitFor(async () => (await status(pb)) === 'unauthorized', 10_000);
       check('D5', 'A wrong token is reported as such', refused !== false, (await pb.locator('[data-testid=status]').textContent()) ?? '');
       await bad.close();
@@ -805,6 +812,41 @@ try {
       check('T4', 'Closing the writer tab makes the waiting tab the writer, without a reload', promoted !== false && reached2 !== false, ms(promoted));
     }
 
+    // ---------- S. Settings: vault status and held-back deletes ----------
+    if (want('S')) {
+      await p1.click('[data-testid=open-settings]');
+      const shown = await waitFor(async () => ((await p1.locator('[data-testid=vault-path]').textContent()) ?? '').endsWith('vault'), 10_000);
+      check('S1', 'In vault mode the settings show the vault folder of the server', shown !== false, (await p1.locator('[data-testid=vault-path]').textContent()) ?? '');
+
+      // A mass delete on disk: 30 files at once, three quarters of the vault.
+      const HELD = 30;
+      fs.mkdirSync(fileAt('held'), { recursive: true });
+      for (let i = 0; i < HELD; i++) fs.writeFileSync(fileAt(`held/h${String(i).padStart(2, '0')}.md`), `# Held ${i}\n`);
+      await waitFor(() => idInFile(`held/h${HELD - 1}.md`), 20_000);
+      const heldId = idInFile('held/h00.md')!;
+      await openNote(p1, NOTE);
+      fs.rmSync(fileAt('held'), { recursive: true, force: true });
+      const notice = await waitFor(async () => (await p1.locator('[data-testid=held-deletes-notice]').count()) === 1, 20_000);
+      await p1.click('[data-testid=held-deletes-notice] button');
+      const listed = await waitFor(async () => ((await p1.locator('[data-testid=held-deletes]').textContent()) ?? '').includes(`${HELD} files disappeared`), 5000);
+      check('S2', 'Files deleted on disk all at once are held back and shown, with a notice', notice !== false && listed !== false, ms(notice));
+
+      await p1.click('[data-testid=restore-deletes]');
+      const back = await waitFor(() => readIfExists(fileAt('held/h00.md')) !== null && readIfExists(fileAt(`held/h${HELD - 1}.md`)) !== null, 10_000);
+      const cleared = await waitFor(async () => (await p1.locator('[data-testid=held-deletes]').count()) === 0, 10_000);
+      check('S3', '"Put the files back" writes them back from their notes', back !== false && cleared !== false && idInFile('held/h00.md') === heldId);
+
+      fs.rmSync(fileAt('held'), { recursive: true, force: true });
+      const again = await waitFor(async () => (await p1.locator('[data-testid=confirm-deletes]').count()) === 1, 20_000);
+      await p1.click('[data-testid=confirm-deletes]');
+      const cleared2 = await waitFor(async () => (await p1.locator('[data-testid=held-deletes]').count()) === 0, 10_000);
+      const { client: watcher, vault: seen } = await nodeClient();
+      const gone = await waitFor(() => !seen.files().some((f) => f.id === heldId), 10_000);
+      await watcher.close();
+      check('S4', 'Confirming deletes the notes everywhere and leaves the folder empty', again !== false && cleared2 !== false && gone !== false && readIfExists(fileAt('held/h00.md')) === null);
+      await openNote(p1, NOTE);
+    }
+
     // ---------- P. 2,000-row table ----------
     if (want('P')) {
       const N = 2000;
@@ -823,7 +865,7 @@ try {
       const p3 = await ctx3.newPage();
       attach(p3, 'Cy');
       const t0 = performance.now();
-      await p3.goto(`${server.http}/#view=${bulkView}`);
+      await p3.goto(`${server.page}/#view=${bulkView}`);
       await indexReady(p3);
       const indexed = performance.now() - t0;
       const firstRows = await waitFor(async () => (await p3.locator('[data-testid=row]').count()) > 0, 60_000);

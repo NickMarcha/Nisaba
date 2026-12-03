@@ -17,6 +17,17 @@ pub struct Config {
     pub workspace: String,
     /// None means anyone who can reach the server can read and change every note.
     pub token: Option<String>,
+    /// For a server only meant for this machine (the desktop app): refuse
+    /// requests whose `Host` is not `127.0.0.1`, `localhost` or `[::1]`,
+    /// which stops DNS rebinding, and require the token on every route,
+    /// `/healthz` included. Needs `token`.
+    pub loopback_only: bool,
+    /// Browser origins allowed to call `/sync` and `/api`. Requests that
+    /// carry another `Origin` are refused; requests without one (programs
+    /// that are not browsers) are not. The listed origins also get CORS
+    /// headers, so a page served from elsewhere can use the API.
+    /// None turns the check off.
+    pub allowed_origins: Option<Vec<String>>,
     pub web_dir: Option<PathBuf>,
     pub compact_min_rows: usize,
     pub compact_idle: Duration,
@@ -56,6 +67,8 @@ impl Default for Config {
             data_dir: PathBuf::from("data"),
             workspace: "main".into(),
             token: None,
+            loopback_only: false,
+            allowed_origins: None,
             web_dir: None,
             compact_min_rows: 200,
             compact_idle: Duration::from_secs(60),
@@ -127,6 +140,21 @@ impl Config {
                 .unwrap_or(d.data_dir),
             workspace,
             token: var("NISABA_TOKEN"),
+            loopback_only: match var("NISABA_LOOPBACK_ONLY").as_deref() {
+                None | Some("0") | Some("false") => false,
+                Some("1") | Some("true") => true,
+                Some(other) => {
+                    return Err(format!(
+                        "NISABA_LOOPBACK_ONLY must be 1 or 0, got {other:?}"
+                    ))
+                }
+            },
+            allowed_origins: var("NISABA_ALLOWED_ORIGINS").map(|v| {
+                v.split([',', ' '])
+                    .map(|o| o.trim().trim_end_matches('/').to_string())
+                    .filter(|o| !o.is_empty())
+                    .collect()
+            }),
             web_dir: var("NISABA_WEB_DIR").map(PathBuf::from),
             compact_min_rows: num("NISABA_COMPACT_MIN_ROWS", d.compact_min_rows as u64)? as usize,
             compact_idle: Duration::from_secs(num(

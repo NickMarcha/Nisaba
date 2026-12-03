@@ -1,6 +1,6 @@
 # Architecture
 
-This describes the planned rebuild, decided in December 2026. The code in `apps/` and `packages/` is the March 2026 prototype and does not follow it. See [Prototype status](#prototype-status) at the end. Test results that back these decisions are in `spikes/`.
+This describes the rebuild decided in December 2026. The core library, the server, the web client and the desktop app follow it; the March 2026 prototype they replace is described under [Prototype status](#prototype-status) at the end. Test results that back these decisions are in `spikes/`.
 
 ## Overview
 
@@ -185,7 +185,7 @@ Clients authenticate with a token. Hosted workspaces need per-user tokens and pe
 ### Storage
 
 - **Server.** One SQLite file per workspace holds the update log, document snapshots, the manifest and permissions. A background job compacts the update log into snapshots and keeps history according to the retention setting.
-- **Desktop.** Documents are stored in the app data folder, next to but outside the vault.
+- **Desktop.** The app runs the server, which stores documents in the app data folder, outside the vault (see [Desktop](#desktop)).
 - **Browser.** Documents are stored in IndexedDB, one database per server and workspace. One tab per browser writes it: the tab that holds a Web Lock. Other tabs are read-only and can ask the writer to hand over. See `apps/web/src/sync/tabs.ts`.
 
 ## Desktop file bridge
@@ -269,14 +269,46 @@ It also:
 
 ### Desktop
 
-A Tauri 2 window running the web client against the local server. The window is thin, so moving to Electron later would be cheap.
+A Tauri 2 window around the web client from `apps/web`, with `crates/nisaba-server` running inside the app process in vault mode on the folder the user picked. The window is thin, so moving to Electron later would be cheap: the same page and the same server library, with a different shell around them.
 
 Before committing to Tauri, repeat the Linux benchmark on Ubuntu 24.04 with Intel graphics. On CachyOS with WebKitGTK 2.54 and NVIDIA it matched Chromium for typing and scrolling, but that is close to the best case.
 
+**The page.** The window loads the built web client from the app's own origin (`tauri://localhost` on Linux and macOS, `http://tauri.localhost` on Windows). That origin stays the same across launches, so IndexedDB, the OPFS index and the Web Lock keep working the way they do in a browser. The client asks the app for the server's address and token over IPC and then talks to the server as it would to a remote one, over `/sync` and `/api`. The service worker is not registered in the app, since its files come from the app itself. If the OPFS SAH pool cannot be opened (an older WebKitGTK), the index falls back to SQLite in memory and is rebuilt on each start, which the sidebar says.
+
+**The local server.** On launch the app opens the last vault: it starts the server on `127.0.0.1` on a free port with a new random token (32 bytes). Switching vaults stops the server, which writes out pending files, and starts one on the other folder; the page then reloads on the new address. Each start gets a new port and token, so the page keys its storage by vault (`desktop:<key>`) instead of by address. Other programs on the machine and pages in any browser can reach that port, so the server runs with two extra checks (`loopback_only` and `allowed_origins` in its config):
+
+- Every request needs the token, `/healthz` included.
+- Requests whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` are refused. A web page can point a name it owns at 127.0.0.1 (DNS rebinding) and then call the server as its own origin; its requests still carry its own name in `Host`.
+- `/sync` and `/api` refuse browser requests from any origin but the app's. Requests without an `Origin` header come from programs, not pages, and only need the token. The app's origins also get CORS headers.
+
+The token reaches the page over IPC, not in a URL. It does appear in the WebSocket URL (`?token=`), since browsers cannot set headers on a WebSocket, but that URL goes to the local server only, which does not log it.
+
+**IPC.** The app's commands are declared in `build.rs`, so each is a permission the window's capability must grant: read the state, choose a folder, open a vault, retry, forget a recent vault, set the remote server, check for and install an update. Plugin commands are not exposed to the page: the folder dialog and the updater are called from Rust. Notes never pass through IPC. The capability applies to the main window and the app's own origin only. Links to other sites open in the default browser, and pages cannot open new windows.
+
+**Data.** Nothing but notes and `.nisaba/*.md` goes into the vault:
+
+```text
+<app data>/                   %APPDATA%\dev.nisaba on Windows, ~/.local/share/dev.nisaba on Linux,
+                              or data\ next to Nisaba.exe in the portable build
+  settings.json               recent vaults; the first is opened on launch
+  nisaba.log                  the app's log
+  vaults/<key>/               one per vault, keyed by a hash of the folder's path
+    vault.json                which folder this is
+    upstream.json             the remote server and its token
+    main/workspace.db         the server's SQLite file: docs and history
+  webview/                    portable build only: the window's storage
+```
+
+A vault moved to another folder gets a new data folder. Its files keep their ids, so nothing is lost but the local history, which the remote server also has. The token for the remote server is stored in `upstream.json`, created with mode 600 on Linux and macOS; on Windows the app data folder is already private to the user. The OS keychain was left out: on Linux it needs a running Secret Service, which not every desktop has, and the portable build would lose its token on another machine.
+
+**Remote server.** The settings take the remote server's address and token, the same as `NISABA_UPSTREAM_URL` and `NISABA_UPSTREAM_TOKEN`, and restart the local server with them. The settings page shows the link's state from `/api/upstream/status`, and the files the bridge holds back or could not read from `/api/vault/status`, with buttons to confirm or restore held-back deletes. A browser shows the same panels when the server it talks to runs in vault mode or with an upstream.
+
+**Removable drives.** A vault folder missing at launch is never created: the window explains and offers to try again or pick another folder. If the folder disappears while the app runs, the bridge stops reading, writing and deleting until it is back (so an unplugged drive does not turn into deletes, and writes do not recreate the folder on another disk), the window shows a notice, and changes from other devices are written when it returns.
+
 Security rules for the desktop:
 
-- Tauri commands only accept paths inside the vault.
-- A content security policy is set.
+- The page has no file access. Files are read and written by the server's vault bridge, inside the vault only.
+- A content security policy is set; the page may connect to itself, IPC and `127.0.0.1` only.
 - No user or agent HTML runs in the main window.
 
 ## Hosting
@@ -349,7 +381,7 @@ Still untested:
 
 ## Prototype status
 
-The March 2026 prototype in `apps/` and `packages/` was a few days of work. The rebuild replaces its sync layer and data model. The UI components, editor setup and live preview can be reused.
+The March 2026 prototype was a few days of work. The rebuild replaced its sync layer and data model, and its code was removed in Phase 3, apart from the editor's live preview and wikilink completion, which moved into `apps/web`.
 
 Known problems in the prototype:
 

@@ -28,11 +28,7 @@ WORKDIR /src
 COPY package.json package-lock.json ./
 COPY apps/web/package.json apps/web/
 COPY apps/desktop/package.json apps/desktop/
-COPY packages/core/package.json packages/core/
-COPY packages/ui/package.json packages/ui/
-COPY packages/logger/package.json packages/logger/
 RUN npm ci --workspace @nisaba/web --include-workspace-root --no-audit --no-fund
-COPY packages packages
 COPY apps/web apps/web
 COPY --from=core-wasm /out apps/web/src/generated/nisaba-core
 RUN npm run build:bundle --workspace @nisaba/web

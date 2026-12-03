@@ -5,7 +5,7 @@
 //   http://localhost:8765?token=abc&workspace=team
 // Opening the page as https://host/#token=abc stores the token and removes it
 // from the address bar.
-import { parseServerAddress } from '@nisaba/core/serverUrl';
+import { parseServerAddress } from './lib/serverUrl.ts';
 
 const SERVER_URL_KEY = 'nisaba-web-server-url';
 const NAME_KEY = 'nisaba-web-name';
@@ -15,6 +15,8 @@ export interface ServerSettings {
   ws: string;
   token: string | null;
   workspace: string;
+  /** Name for this browser's storage of the workspace. Defaults to the address; the desktop app sets one per vault, since its port changes. */
+  store?: string;
 }
 
 /** In dev the server runs separately; in a deployment the server also serves this page. */

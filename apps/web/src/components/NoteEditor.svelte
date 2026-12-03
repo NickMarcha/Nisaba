@@ -8,9 +8,9 @@
   import { markdown } from '@codemirror/lang-markdown';
   import { oneDark } from '@codemirror/theme-one-dark';
   import { UndoManager, type LoroDoc } from 'loro-crdt';
-  import { livePreview } from '@nisaba/ui/editor/livePreview';
-  import { wikilinkAutocomplete } from '@nisaba/ui/editor/wikilinkAutocomplete';
-  import { renderMarkdown } from '@nisaba/ui/renderMarkdown';
+  import { livePreview } from '../editor/livePreview.ts';
+  import { wikilinkAutocomplete } from '../editor/wikilinkAutocomplete.ts';
+  import { renderMarkdown } from '../editor/renderMarkdown.ts';
   import { LoroExtensions } from '../vendor/loro-codemirror/index.js';
   import { BODY, NON_EDITOR_ORIGIN } from '../sync/docmodel.ts';
   import type { SyncClient } from '../sync/client.ts';

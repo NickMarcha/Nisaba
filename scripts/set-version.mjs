@@ -31,20 +31,12 @@ const cargo = (path) => {
 
 json('apps/desktop/src-tauri/tauri.conf.json', (c) => (c.version = version));
 cargo('apps/desktop/src-tauri/Cargo.toml');
-cargo('apps/sync-server/Cargo.toml');
-for (const p of [
-  'apps/desktop/package.json',
-  'apps/web/package.json',
-  'packages/core/package.json',
-  'packages/ui/package.json',
-  'packages/logger/package.json',
-]) {
+for (const p of ['apps/desktop/package.json', 'apps/web/package.json']) {
   json(p, (c) => (c.version = version));
 }
 
 // Refresh lockfiles so `cargo build --locked` and `npm ci` keep working.
 execSync('cargo update --workspace --offline', { cwd: 'apps/desktop/src-tauri', stdio: 'inherit' });
-execSync('cargo update --workspace --offline', { cwd: 'apps/sync-server', stdio: 'inherit' });
 execSync('npm install --package-lock-only --no-audit --no-fund', { stdio: 'inherit' });
 
 console.log(`\nNext: git commit -am "Release v${version}" && git tag v${version} && git push && git push origin v${version}`);

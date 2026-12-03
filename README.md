@@ -1,6 +1,6 @@
 # Nisaba
 
-![Nisaba logo](packages/ui/src/lib/nisaba-logo.svg)
+![Nisaba logo](apps/web/src/lib/nisaba-logo.svg)
 
 A self-hostable, local-first knowledge system built around **Markdown as the source of truth**, with **real-time collaboration**, **relational views**, and **portable data**.
 
@@ -19,17 +19,20 @@ Nisaba aims to combine both: Markdown portability, local-first editing, realtime
 
 ## Status
 
-Rebuilding (December 2026); see [Architecture](docs/architecture.md) and [Roadmap](docs/roadmap.md). The new sync server is in `crates/nisaba-server`, and the web client in `apps/web` now runs on it. The desktop app and `apps/sync-server` are still the March 2026 prototype described below. Its sync is unreliable, so keep backups of anything you put in it.
+Rebuilt in December 2026; see [Architecture](docs/architecture.md) and [Roadmap](docs/roadmap.md). The sync server is `crates/nisaba-server`, the web client `apps/web`, and the desktop app `apps/desktop` runs the same web client with the server built in. The March 2026 prototype is gone. The desktop app is new and has only been tried on Windows, so keep backups of your notes (a git repository of the vault folder works).
 
-## Prototype features
+## Desktop app
 
-- **Desktop (Tauri):** Open a vault folder, tree file list, Markdown editor (raw/edit/split/read), Blocks and Links views, rename and create notes. Sync indicator for unsynced files. File watcher and close handler.
-- **Sync server:** Yjs WebSocket, SQLite persistence. `GET/PUT /api/files`. CORS for web client.
-- **Relationships:** Wikilink autocomplete, frontmatter relations, Links view (outbound + backlinks).
+`apps/desktop` is a Tauri window around the web client. It runs the sync server inside the app on a folder of Markdown files you choose (the vault), so the files stay ordinary files: edit them in Nisaba, vim, VS Code, Obsidian or with git, and the changes merge.
 
-## Web client (rebuild)
+- Choose a folder, switch between recent ones, and the last one opens on launch.
+- Works with no server. To share notes with other devices, enter a Nisaba server's address and token in Settings; the app syncs when it can reach it and keeps working when it cannot.
+- If many files disappear from the folder at once, the deletes are held back until you confirm them or put the files back. If the folder itself disappears (an unplugged drive), nothing is deleted, and changes are written when it is back.
+- Windows installer and portable zip, Linux AppImage, `.deb`, `.rpm` and the AUR package `nisaba-bin`. See [Deployment](docs/deployment.md).
 
-`apps/web` talks to `crates/nisaba-server` over its sync protocol. Each note is a Loro document, and the server writes it out as a `.md` file.
+## Web client
+
+`apps/web` talks to `crates/nisaba-server` over its sync protocol. Each note is a Loro document, and the server writes it out as a `.md` file. The desktop app shows the same client.
 
 - File tree from the vault manifest. Create, rename (a rename takes a path, so it also moves between folders) and delete notes.
 - CodeMirror editor with live preview, plus source, split and read modes. Other people's cursors show with their name. Undo only undoes your own typing.
@@ -58,10 +61,10 @@ cargo install wasm-bindgen-cli --version 0.2.130 --locked
 
 ```bash
 npm install
-npm run dev:server  # New sync server (crates/nisaba-server) on port 8765, for the web client
+npm run dev:server  # Sync server (crates/nisaba-server) on port 8765, for the web client
 npm run dev:web     # Web client on http://localhost:5173
-npm run dev:sync    # Prototype sync server (apps/sync-server), for the desktop app
-npm run dev:desktop # Tauri desktop app (prototype)
+npm run dev:desktop # Desktop app: the web client's dev server in a Tauri window, with the server built in
+npm run build:desktop # Desktop installers (needs TAURI_SIGNING_PRIVATE_KEY for the updater files)
 ```
 
 To try the web client on a folder of notes, run the server in vault mode, then open http://localhost:5173/#token=dev:
@@ -81,10 +84,18 @@ NISABA_WEB_DIR=../../apps/web/dist NISABA_TOKEN=dev cargo run --release
 
 The service worker only runs in a production build. Browsers only allow it, and the Web Locks API behind the one-writing-tab rule, on `https://` or `localhost`. Over plain `http://` from another host every tab writes, as before.
 
-End-to-end tests for the web client build the server and the client, start the server in vault mode on a temporary folder, and drive headless browsers (Edge on Windows, Chrome elsewhere, then Playwright's Chromium; `BROWSER=<channel>` or `CHROME_PATH=<executable>` picks another). The checks are listed at the top of `apps/web/tests/run.ts`. CI runs them on Linux.
+End-to-end tests for the web client build the server and the client, start the server in vault mode on a temporary folder, and drive headless browsers (Edge on Windows, Chrome elsewhere, then Playwright's Chromium; `BROWSER=<channel>` or `CHROME_PATH=<executable>` picks another). The checks are listed at the top of `apps/web/tests/run.ts`. `npm run test:desktop` runs the same checks against the server as the desktop app starts it, with the page on another origin like the app's window. CI runs both on Linux.
 
 ```bash
 npm run test:web
+npm run test:desktop
+```
+
+The desktop app's Rust tests start its server the way the app does and sync a file through it. On Windows, a smoke test opens the real window and drives it over WebView2's DevTools port:
+
+```bash
+cd apps/desktop/src-tauri && cargo test
+cd apps/desktop && npx tauri build --debug --no-bundle && npm run test:smoke
 ```
 
 ## Project structure
@@ -92,15 +103,11 @@ npm run test:web
 ```
 nisaba/
   apps/
-    desktop/       # Tauri + Svelte (local vault, Rust backend)
+    desktop/       # Tauri window around apps/web, with crates/nisaba-server running inside (src-tauri)
     web/           # Svelte web client on Loro (talks to crates/nisaba-server)
-    sync-server/   # Prototype sync server (Yjs), used by the desktop app until Phase 3
   crates/
     nisaba-core/   # Rust core: parse, project, diff, index rows and queries, schemas, views (native and WebAssembly)
-    nisaba-server/ # Rust sync server: Loro docs, SQLite per workspace, vault mode
-  packages/
-    core/          # Shared types (blocks, relations)
-    ui/            # Shared Svelte components
+    nisaba-server/ # Rust sync server: Loro docs, SQLite per workspace, vault mode, upstream sync
   spikes/
     loro-offline/  # Loro merge behaviour tests
     loro-sync/     # Editor, sync server and file bridge tests
@@ -114,7 +121,7 @@ nisaba/
 - [Supported Workflows](docs/supported-workflows/README.md) — Target workflows extracted from real use cases
 - [Testing Multi-View Workflow](docs/testing-multi-view-workflow.md) — How to test table, kanban, calendar views
 - [Deployment and releases](docs/deployment.md) — Docker, Tailscale, Cloudflare, release workflow, AUR
-- [Desktop troubleshooting](docs/desktop-troubleshooting.md) — Port 1420, WebView2, dev tips
+- [Desktop troubleshooting](docs/desktop-troubleshooting.md) — Where the app keeps its data, logs, WebView2, dev tips
 
 ## License
 

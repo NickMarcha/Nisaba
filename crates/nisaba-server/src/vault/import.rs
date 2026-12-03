@@ -369,6 +369,9 @@ impl Bridge {
             }
             return;
         }
+        if !self.opts.root.is_dir() {
+            return; // the folder went away during this round; see Watching::check
+        }
         let due: Vec<(String, OnDisk)> = gone
             .into_iter()
             .filter(|(_, _, due)| *due)

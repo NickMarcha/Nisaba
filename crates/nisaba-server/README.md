@@ -1,8 +1,8 @@
 # nisaba-server
 
-The sync server from the rebuild: it stores each workspace's Loro documents in one SQLite file, relays changes between clients over a WebSocket, and keeps a Markdown copy of every workspace on disk. In [vault mode](#vault-mode) the Markdown folder works both ways: edits made to the files by other programs are merged back into the documents. See [docs/architecture.md](../../docs/architecture.md) for where it fits and [PROTOCOL.md](PROTOCOL.md) for the wire protocol.
+The sync server: it stores each workspace's Loro documents in one SQLite file, relays changes between clients over a WebSocket, and keeps a Markdown copy of every workspace on disk. In [vault mode](#vault-mode) the Markdown folder works both ways: edits made to the files by other programs are merged back into the documents. See [docs/architecture.md](../../docs/architecture.md) for where it fits and [PROTOCOL.md](PROTOCOL.md) for the wire protocol.
 
-It replaces `apps/sync-server`, the prototype server, which keeps running until the clients move over. This crate only has `single` mode so far: one workspace per server. With [upstream sync](#upstream-sync) a server can also replicate its workspace to another server, as the desktop app will do.
+It runs on its own (Docker, `cargo run`) and inside the desktop app, which uses it as a library (`nisaba_server::start`) in vault mode on the user's folder. This crate only has `single` mode so far: one workspace per server. With [upstream sync](#upstream-sync) a server can also replicate its workspace to another server, as the desktop app does.
 
 ## Running
 
@@ -16,10 +16,10 @@ NISABA_TOKEN=change-me NISABA_DATA_DIR=/srv/nisaba cargo run --release
 Routes:
 
 - `/sync`: the WebSocket, behind the token
-- `/api/vault/status`: in vault mode, the files the bridge could not import and why, and the deletes the [guard](#mass-delete-guard) is holding back, behind the token (404 otherwise)
+- `/api/vault/status`: in vault mode, whether the folder is `missing`, the files the bridge could not import and why, and the deletes the [guard](#mass-delete-guard) is holding back, behind the token (404 otherwise)
 - `POST /api/vault/deletes`: in vault mode, `{"action": "confirm"}` or `{"action": "restore"}` for held-back deletes, behind the token
 - `/api/upstream/status`: with [upstream sync](#upstream-sync), the state of the link, behind the token (404 otherwise)
-- `/healthz`: `ok`, no token
+- `/healthz`: `ok`, no token (with `NISABA_LOOPBACK_ONLY`, behind the token)
 - everything else: the web client from `NISABA_WEB_DIR`, if set, with the prototype server's content security policy plus `'wasm-unsafe-eval'`, which the client needs to run Loro as WebAssembly
 
 ## Configuration
@@ -43,7 +43,18 @@ Routes:
 | `NISABA_UPSTREAM_TOKEN` | unset | Token for the upstream, sent as `Authorization: Bearer` |
 | `NISABA_LORO_MEMORY_MB` | unset | Soft memory budget for all live Loro docs. Above it Loro frees caches. |
 | `NISABA_MAX_MESSAGE_MB` | `256` | Largest WebSocket message accepted |
+| `NISABA_LOOPBACK_ONLY` | `0` | `1`: answer only requests whose `Host` is `127.0.0.1`, `localhost` or `[::1]` (403 otherwise), and put `/healthz` behind the token too. Needs `NISABA_TOKEN`; the server refuses to start without it. See [Access checks](#access-checks). |
+| `NISABA_ALLOWED_ORIGINS` | unset | Comma or space separated list of page origins. When set, a request to `/sync` or `/api` that carries an `Origin` header not in the list gets 403, and these origins get CORS headers. Requests without `Origin` (other programs) only need the token. |
 | `RUST_LOG` | `info` | Log filter |
+
+## Access checks
+
+Every request to `/sync` and `/api` needs the token, as `Authorization: Bearer <token>` or `?token=` on the WebSocket URL (browsers cannot set headers on a WebSocket). The desktop app turns on two more checks for its local server, since it listens on 127.0.0.1 where any program and any web page in a browser can reach it:
+
+- `NISABA_LOOPBACK_ONLY=1` refuses requests whose `Host` is not a loopback name. A web page that points a DNS name of its own at 127.0.0.1 (DNS rebinding) sends its own name as `Host`, so it gets 403 before the token is even checked.
+- `NISABA_ALLOWED_ORIGINS` limits browsers to the app's own page (`tauri://localhost`, `http://tauri.localhost`). Another page in a browser on the same machine cannot open the WebSocket or call `/api`, even if the token leaked to it.
+
+Both are off by default, which is what Docker needs: there the server sits behind a reverse proxy or Tailscale with its own host name, and the web client it serves is on the same origin, so browsers send no foreign `Origin`. Turn on `NISABA_ALLOWED_ORIGINS` there only if the page is served from somewhere else. `tests/access.rs` covers both checks.
 
 ## Storage
 
@@ -87,7 +98,7 @@ This copy is for the user: it can be mounted, backed up or put in git. The serve
 
 ## Vault mode
 
-`NISABA_VAULT_DIR=<folder>` attaches a folder of Markdown files to the workspace. This is how the desktop app will run the server: the user's vault folder, edited by Nisaba, vim, VS Code, Obsidian, git or an agent, kept in step with the workspace and through it with other devices. It follows the rules in [Desktop file bridge](../../docs/architecture.md#desktop-file-bridge).
+`NISABA_VAULT_DIR=<folder>` attaches a folder of Markdown files to the workspace. This is how the desktop app runs the server: the user's vault folder, edited by Nisaba, vim, VS Code, Obsidian, git or an agent, kept in step with the workspace and through it with other devices. It follows the rules in [Desktop file bridge](../../docs/architecture.md#desktop-file-bridge).
 
 ```
 NISABA_VAULT_DIR=~/Notes NISABA_TOKEN=change-me cargo run --release
@@ -154,11 +165,12 @@ The replica doubles the memory used for docs. For a desktop vault this is a few 
 
 - The bridge stores which folder its `vault_files` rows belong to. Pointing `NISABA_VAULT_DIR` at another folder starts fresh rather than treating every file as deleted.
 - If the folder is missing at start and the bridge has written to it before (an unmounted drive), the server refuses to start.
+- If the folder disappears while the server runs (a USB drive pulled out), the bridge stops watching it and deletes nothing: it skips imports, deletes and writes, and `/api/vault/status` shows `"missing": true`. Sync with clients and the upstream goes on. When the folder is back, it watches again and checks every file, writing what changed meanwhile.
 - Manifest paths come from other devices and are checked before writing: no `..`, no absolute paths or drive letters, nothing inside skipped or hidden folders.
 
 ## Upstream sync
 
-`NISABA_UPSTREAM_URL` makes the server a client of another server for its workspace. This is how the desktop app will work: the server runs locally in vault mode, local clients and the vault folder talk to it, and it replicates to the shared server whenever it can reach it.
+`NISABA_UPSTREAM_URL` makes the server a client of another server for its workspace. This is how the desktop app works: the server runs locally in vault mode, local clients and the vault folder talk to it, and it replicates to the shared server whenever it can reach it.
 
 ```
 NISABA_VAULT_DIR=~/Notes NISABA_UPSTREAM_URL=wss://notes.example.com/sync \
@@ -197,7 +209,7 @@ Reconnecting after offline work costs one round trip: in the tests, a 2,000-doc 
 | `vault` | Vault mode: `bridge` (state, link to the actor), `import` (files changed on disk), `writeout` (writes, moves, trash), `scan` (startup), `merge` (seeding, base choice, fork import), `guard` (mass-delete decision), `disk` (file I/O with retries), `paths` (skip list, `.nisaba/`, reserved names) |
 | `upstream` | Upstream sync: the link to another server |
 | `docmodel` | The doc layout (`body`, `props`, `set:<key>`) and conversion to and from Markdown |
-| `http` | Routes, token check, the per-connection loop |
+| `http` | Routes, token, Host and Origin checks, the per-connection loop |
 | `config` | Environment variables |
 
 One actor per workspace, not per doc: the global `seq`, the manifest rules and the handshake all need one consistent view of the workspace, and a single thread gives that without locks. A `multi` mode would keep a registry of these actors (the `Registry` in `http.rs` already maps names to them) and open them on demand.
@@ -212,4 +224,4 @@ cargo test --test js_interop -- --ignored --nocapture   # needs Node and loro-cr
 
 [tests/README.md](tests/README.md) describes the test harness in `tests/common/`, the spike checks in `tests/scenarios.rs`, the soak test in `tests/soak.rs`, and how to run them.
 
-The integration tests in `tests/sync.rs` start a server on a random port and connect clients built on the `loro` crate. `tests/vault.rs` runs servers in vault mode on temporary folders and edits the files the way editors, agents and git do, with the test client standing in for other devices. `tests/upstream.rs` runs three servers: a remote one and two local ones in vault mode with it as their upstream, behind TCP proxies the tests cut and restore to take a device offline. The JavaScript test starts the server and runs `tests/interop.mjs` with `loro-crdt` from `spikes/loro-sync/node_modules`, or from the folder in `LORO_CRDT`.
+The integration tests in `tests/sync.rs` start a server on a random port and connect clients built on the `loro` crate. `tests/vault.rs` runs servers in vault mode on temporary folders and edits the files the way editors, agents and git do, with the test client standing in for other devices. `tests/access.rs` checks the token, Host and Origin rules. `tests/upstream.rs` runs three servers: a remote one and two local ones in vault mode with it as their upstream, behind TCP proxies the tests cut and restore to take a device offline. The JavaScript test starts the server and runs `tests/interop.mjs` with `loro-crdt` from `spikes/loro-sync/node_modules`, or from the folder in `LORO_CRDT`.

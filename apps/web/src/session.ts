@@ -1,6 +1,6 @@
 // One running connection to a workspace: storage, sync client and vault.
 // main.ts opens a new session whenever this tab's role changes (tabs.ts).
-import { createLogger } from '@nisaba/logger';
+import { createLogger } from './lib/logger.ts';
 import { SyncClient } from './sync/client.ts';
 import { openIdbStorage } from './sync/store.ts';
 import { Vault } from './sync/vault.ts';
@@ -32,7 +32,7 @@ async function checkToken(server: ServerSettings): Promise<boolean | null> {
 }
 
 /** The IndexedDB database (and Web Lock) for one server and workspace. */
-export const storeName = (server: ServerSettings) => `${server.http}|${server.workspace}`;
+export const storeName = (server: ServerSettings) => server.store ?? `${server.http}|${server.workspace}`;
 
 export async function openSession(server: ServerSettings, role: Role): Promise<Session> {
   const storage = await openIdbStorage(storeName(server));

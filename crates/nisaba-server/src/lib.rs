@@ -43,6 +43,9 @@ pub struct RunningServer {
 impl RunningServer {
     /// Open the workspace, bind and start serving.
     pub async fn start(config: Config) -> Result<RunningServer, String> {
+        if config.loopback_only && config.token.is_none() {
+            return Err("loopback_only needs a token".into());
+        }
         if let Some(bytes) = config.loro_memory {
             loro::set_global_memory_budget(
                 loro::GlobalMemoryBudget::new().with_watermarks(bytes, bytes / 10 * 8),
@@ -111,7 +114,11 @@ impl RunningServer {
         map.insert(handle.name.clone(), handle.clone());
         let app = http::router(
             http::Registry { workspaces: map },
-            config.token.clone(),
+            http::Access {
+                token: config.token.clone(),
+                loopback_only: config.loopback_only,
+                allowed_origins: config.allowed_origins.clone(),
+            },
             config.max_message_bytes,
             config.web_dir.as_deref(),
             vault.clone(),

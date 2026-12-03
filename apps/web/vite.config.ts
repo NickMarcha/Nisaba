@@ -45,6 +45,8 @@ export default defineConfig({
   // dev server then answers the .wasm request with index.html.
   // The same for SQLite's .wasm (used by the index worker).
   optimizeDeps: { exclude: ['loro-crdt', '@sqlite.org/sqlite-wasm'] },
+  // The desktop app's dev mode (tauri.conf.json devUrl) expects this port.
+  server: { port: 5173, strictPort: true },
   // The index worker imports modules and WebAssembly, so it is built as an ES module.
   worker: { format: 'es' },
   build: {

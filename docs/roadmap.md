@@ -4,7 +4,7 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
 
 ## Done
 
-- **March 2026 prototype** in `apps/` and `packages/`. It showed live editing between desktop and web, and table, kanban and calendar views. Its sync layer and data model are being replaced.
+- **March 2026 prototype.** It showed live editing between desktop and web, and table, kanban and calendar views. Its sync layer and data model were replaced, and its code removed in Phase 3.
 - **Spikes, December 2026:**
   - Loro merge behaviour, in `spikes/loro-offline`.
   - Editor, sync server and file bridge, in `spikes/loro-sync`.
@@ -26,7 +26,7 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
    - token auth
 3. ~~Desktop file bridge~~ Done: vault mode in `crates/nisaba-server` (`NISABA_VAULT_DIR`). `.md` files in `.nisaba/` (schemas, views) sync as records; other files there are ignored. A guard holds back mass deletes until confirmed or restored. Open: macOS testing. A file read while another program is still writing it is put off until it settles (100 ms, 1 s if the id is missing); if a writer pauses longer than that and the file is read empty, typing that writer never saw can be lost.
 3b. ~~Upstream sync~~ Done: with `NISABA_UPSTREAM_URL` the local server replicates its workspace to a remote server as a client, so the desktop works offline and syncs when online. The remote settles path collisions and duplicate creations; the local server takes its decisions. Follow-ups:
-   - a UI for held-back deletes and for the upstream status
+   - ~~a UI for held-back deletes and for the upstream status~~ done in Phase 3 (settings page)
    - per-user tokens upstream, so history shows who made a change rather than `upstream`
    - test against a real `wss://` server and through a proxy; only `ws://` is tested
    - a doc replaced by the upstream's version (duplicate creation) drops the local history of the losing version from that doc; the content lives on in the conflict copy
@@ -39,7 +39,7 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
 2. ~~Offline storage in IndexedDB, and one writing tab per browser.~~ Done: docs, `last_seq` and unacked docs are stored together in IndexedDB; reconnect sends `hello` with `last_seq` and the dirty docs. A service worker caches the app shell. The tab holding a Web Lock writes; other tabs are read-only with their own live connection and can take over. `npm run test:web` runs 30 end-to-end checks against a real server in vault mode (spike checks A1–A4, B0–B3, C2c, plus vault, create/rename/delete, tabs, and TypeScript against the Rust projection). Follow-ups:
    - send the `loro-codemirror` fixes upstream and drop the vendored copy
    - ~~run `npm run test:web` in CI on Linux~~ added to the CI `web` job (Chrome on `ubuntu-latest`); not yet seen passing there
-   - the Docker image now runs `crates/nisaba-server`; the prototype desktop app still speaks the old protocol and cannot sync with it until Phase 3
+   - ~~the Docker image now runs `crates/nisaba-server`; the prototype desktop app still speaks the old protocol~~ the Phase 3 desktop app syncs with it as its upstream
    - ~~server bug: changing a list property to a single value on disk keeps the list~~ fixed in `apply_parsed`, with a test in `crates/nisaba-server/tests/vault.rs`
    - docs that were never opened are stored as a growing list of updates; compact them in the background
    - a read-only tab keeps updates for docs it has not opened in memory
@@ -60,8 +60,21 @@ Revised December 2026. Decisions are in [Design principles](design-principles.md
 
 ## Phase 3: desktop
 
-1. Tauri (or Electron) window around the web client, running the server locally.
-2. Vault folder handling on Windows and Linux first, then macOS.
+1. ~~Tauri window around the web client, running the server locally.~~ Done: `apps/desktop/src-tauri` runs `crates/nisaba-server` as a library inside the app, in vault mode on the chosen folder, on `127.0.0.1` with a new port and token at each start. The window loads `apps/web` from the app's own origin and gets the address and token over IPC. The server checks the token on every route, refuses a `Host` that is not a loopback name (DNS rebinding) and browser requests from other origins (`loopback_only` and `allowed_origins`, off for the Docker server). The window's capability grants only the app's eight commands. A settings page sets the remote server (upstream) and shows its status, held-back mass deletes with confirm and restore, and files that could not be read; a browser shows the same panels when its server runs in vault mode or with an upstream. Updates as before (Windows installer and AppImage), checked from Rust. The prototype's Yjs sync, data layer, watcher and indexer, `apps/sync-server` and `packages/` are gone; the editor pieces the web client used moved into `apps/web`. See [Architecture](architecture.md#desktop).
+2. ~~Vault folder handling on Windows and Linux first, then macOS.~~ Done for Windows; Linux compiles and runs in CI, but the window has not been tried on a Linux desktop yet. Choose a folder, recent vaults, reopen the last on launch, switch vaults (the server stops and writes out pending files first). App data per vault in the OS data folder (or next to the exe in the portable build), keyed by the folder's path; nothing is written to the vault but notes. A vault missing at launch is reported and never created. The server now stops reading, writing and deleting while the vault folder is gone and picks it up again when it returns; before this, an unplugged drive with fewer than 20 files would have been deleted everywhere.
+
+Tests: `tests/access.rs` in the server (token, Host, Origin, CORS preflight), a vault test for a folder that disappears, `apps/desktop/src-tauri/tests/embedded.rs` (the server as the app starts it: checks, a file synced both ways, switching vaults), `npm run test:desktop` (the 58 web end-to-end checks against that server with the page on another origin), and `npm run test:smoke -w @nisaba/desktop`, which drives the real window on Windows over WebView2's DevTools port (open, type, unplugged folder, remote server, missing vault at launch). CI runs the first three on Linux and `cargo check` on Windows; the smoke test is run by hand.
+
+Follow-ups:
+- try the window on CachyOS (WebKitGTK): OPFS SAH pool or the in-memory fallback, Web Locks, `tauri://localhost` reaching `ws://127.0.0.1`, the folder dialog, a USB stick unplugged while open
+- macOS: compiles in principle; not built or tested
+- the Electron benchmark on Ubuntu 24.04 with Intel graphics is still open
+- the upstream token is in a file in the app data folder (mode 600 on Unix), not the OS keychain
+- moving a vault folder starts a new local data folder; local history stays with the old one (the remote has it if one is set)
+- a vault inside another vault is not prevented. Only one copy of the app runs at a time (a second launch brings the first window forward), so one folder is never open twice on one machine.
+- the server's port and token change at every start, so the page reloads after a switch or a change of remote server
+- `Cargo.lock` holds Tauri 2.12.7 and `tauri-plugin-dialog` 2.8.0, the newest that build with Rust 1.93; newer versions need 1.94
+- per-user tokens upstream (see Phase 1, 3b) so history shows who made a change
 
 ## Phase 4: merge notices and history
 

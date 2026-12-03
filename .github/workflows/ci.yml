@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   web:
-    name: Web client (build and end-to-end tests) and desktop frontend
+    name: Web client (build and end-to-end tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -37,27 +37,11 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build -w @nisaba/web
-      - run: npm run build -w @nisaba/desktop
       # Google Chrome is preinstalled on ubuntu-latest; tests/run.ts falls back
       # to Playwright's Chromium and says what it tried if neither is there.
       - run: npm run test:web
         env:
           BROWSER: chrome
-
-  server:
-    name: Sync server
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/sync-server
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/sync-server
-      - run: cargo test --locked
-      - run: cargo build --release --locked
 
   core:
     name: Core library
@@ -79,8 +63,8 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --target wasm32-unknown-unknown --features wasm
 
-  server-next:
-    name: Sync server (rebuild)
+  server:
+    name: Sync server
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -98,7 +82,8 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
 
   desktop:
-    name: Desktop (Rust check, Linux)
+    name: Desktop (Linux; embedded server and end-to-end tests)
+    # 22.04 like the release build, for the same WebKitGTK and glibc.
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -107,15 +92,58 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            apps/desktop/src-tauri
+            crates/nisaba-core
+      - name: wasm-bindgen version from crates/nisaba-core/Cargo.lock
+        id: wasm-bindgen
+        run: echo "version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' crates/nisaba-core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # The window's page is apps/web/dist, which tauri::generate_context! embeds.
+      - run: npm run build -w @nisaba/desktop
+      - run: cargo fmt --check
+        working-directory: apps/desktop/src-tauri
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: apps/desktop/src-tauri
+      # tests/embedded.rs starts the server the way the app does and syncs a file.
+      - run: cargo test --locked
+        working-directory: apps/desktop/src-tauri
+      # The web end-to-end tests against that server, with the page on
+      # another origin as in the app's window.
+      - run: cargo build --locked --example serve
+        working-directory: apps/desktop/src-tauri
+      - run: npm run test:desktop
+        env:
+          SKIP_BUILD: '1'
+          BROWSER: chrome
+
+  desktop-windows:
+    name: Desktop (Rust check, Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      # tauri::generate_context! needs the built frontend to exist.
-      - run: npm run build -w @nisaba/desktop
-      - run: cargo check --locked
+      # generate_context! needs the page folder to exist. The Linux job builds
+      # the real one; the Windows check does not need the WebAssembly toolchain.
+      - name: Placeholder page
+        run: mkdir -p apps/web/dist && echo '<!doctype html><title>Nisaba</title>' > apps/web/dist/index.html
+      - run: cargo check --locked --all-targets
         working-directory: apps/desktop/src-tauri

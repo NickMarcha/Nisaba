@@ -1,6 +1,7 @@
 // Helpers for tests/run.ts: the server process, waiting, and reporting.
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,15 @@ export const SERVER_BIN = path.join(
   process.env.CARGO_TARGET_DIR ?? path.join(SERVER_CRATE, 'target'),
   'debug',
   process.platform === 'win32' ? 'nisaba-server.exe' : 'nisaba-server',
+);
+
+export const DESKTOP_CRATE = path.join(REPO, 'apps/desktop/src-tauri');
+/** The desktop app's server without its window: `examples/serve.rs`. */
+export const DESKTOP_SERVE = path.join(
+  process.env.CARGO_TARGET_DIR ?? path.join(DESKTOP_CRATE, 'target'),
+  'debug',
+  'examples',
+  process.platform === 'win32' ? 'serve.exe' : 'serve',
 );
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -63,25 +73,64 @@ export interface ServerOpts {
   dataDir: string;
   vaultDir?: string;
   webDir?: string;
+  /**
+   * Start the server the way the desktop app does (`examples/serve.rs`:
+   * random port and token, loopback and origin checks, data in an app data
+   * folder) and serve the page from a separate origin, as the app's window
+   * does. Needs `vaultDir` and `webDir`.
+   */
+  desktop?: boolean;
+}
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript',
+  '.css': 'text/css',
+  '.wasm': 'application/wasm',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json',
+};
+
+/** The built web client on its own origin, standing in for the app's `tauri://localhost`. */
+function staticServer(dir: string, port: number): Promise<http.Server> {
+  const srv = http.createServer((req, res) => {
+    const rel = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname).replace(/^\/+/, '');
+    let file = path.join(dir, rel);
+    if (!file.startsWith(dir) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(dir, 'index.html');
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] ?? 'application/octet-stream' });
+    fs.createReadStream(file).pipe(res);
+  });
+  return new Promise((resolve) => srv.listen(port, '127.0.0.1', () => resolve(srv)));
 }
 
 export class Server {
   proc: ChildProcess | null = null;
   readonly opts: ServerOpts;
   log = '';
+  /** The token the server wants: the one given, or the desktop server's own. */
+  token: string;
+  private desktopAddr: { http: string; ws: string } | null = null;
+  private pages: http.Server | null = null;
+  private pageOrigin: string | null = null;
 
   constructor(opts: ServerOpts) {
     this.opts = opts;
+    this.token = opts.token;
   }
 
   get http() {
-    return `http://127.0.0.1:${this.opts.port}`;
+    return this.desktopAddr?.http ?? `http://127.0.0.1:${this.opts.port}`;
   }
   get ws() {
-    return `ws://127.0.0.1:${this.opts.port}`;
+    return this.desktopAddr?.ws ?? `ws://127.0.0.1:${this.opts.port}`;
+  }
+  /** Where the browser loads the page from. */
+  get page() {
+    return this.pageOrigin ?? this.http;
   }
 
   async start() {
+    if (this.opts.desktop) return this.startDesktop();
     const env: Record<string, string> = {
       ...(process.env as Record<string, string>),
       NISABA_ADDR: `127.0.0.1:${this.opts.port}`,
@@ -103,13 +152,50 @@ export class Server {
     if (up === false) throw new Error(`server did not start:\n${this.log}`);
   }
 
+  private async startDesktop() {
+    if (!this.pages) {
+      const port = await freePort();
+      this.pages = await staticServer(this.opts.webDir!, port);
+      // `localhost` rather than 127.0.0.1, so the page and the server differ in host too.
+      this.pageOrigin = `http://localhost:${port}`;
+    }
+    const env = { ...(process.env as Record<string, string>), RUST_LOG: process.env.RUST_LOG ?? 'warn' };
+    this.proc = spawn(DESKTOP_SERVE, [this.opts.vaultDir!, this.opts.dataDir, this.pageOrigin!], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '';
+    const ready = new Promise<void>((resolve, reject) => {
+      this.proc!.stdout!.on('data', (d: Buffer) => {
+        out += d.toString();
+        const line = out.split('\n')[0];
+        if (out.includes('\n') && !this.desktopAddr) {
+          const info = JSON.parse(line) as { http: string; ws: string; token: string };
+          this.desktopAddr = { http: info.http, ws: info.ws };
+          this.token = info.token;
+          resolve();
+        }
+      });
+      this.proc!.once('exit', (code) => reject(new Error(`desktop server exited with ${code}:\n${this.log}`)));
+    });
+    this.proc.stderr!.on('data', (d: Buffer) => {
+      this.log += d.toString();
+      if (process.env.SERVER_LOG) process.stderr.write('    [server] ' + d);
+    });
+    await ready;
+  }
+
   stop(): Promise<void> {
     const p = this.proc;
     this.proc = null;
+    this.desktopAddr = null;
+    const pages = this.pages;
+    this.pages = null;
+    pages?.closeAllConnections();
+    pages?.close();
     if (!p || p.exitCode !== null) return Promise.resolve();
     return new Promise((r) => {
       p.once('exit', () => r());
-      p.kill();
+      // The desktop server stops cleanly when its stdin closes.
+      if (this.opts.desktop) p.stdin!.end();
+      else p.kill();
     });
   }
 }

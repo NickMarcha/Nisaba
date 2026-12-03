@@ -9,18 +9,20 @@
     "build:bundle": "vite build",
     "build": "node scripts/build-core.mjs && vite build",
     "preview": "vite preview",
-    "test:e2e": "node tests/run.ts"
+    "test:e2e": "node tests/run.ts",
+    "test:e2e:desktop": "node tests/run.ts --desktop"
   },
   "dependencies": {
+    "@codemirror/autocomplete": "^6.0.0",
     "@codemirror/lang-markdown": "^6.3.0",
+    "@codemirror/language": "^6.11.0",
     "@codemirror/state": "^6.4.0",
     "@codemirror/theme-one-dark": "^6.1.2",
     "@codemirror/view": "^6.23.0",
-    "@nisaba/core": "*",
-    "@nisaba/logger": "*",
-    "@nisaba/ui": "*",
     "@sqlite.org/sqlite-wasm": "3.54.1-build1",
+    "@tauri-apps/api": "^2.0.0",
     "codemirror": "^6.0.1",
+    "dompurify": "^3.5.1",
     "loro-crdt": "1.19.1",
     "marked": "^15.0.0",
     "svelte": "^5.0.0"

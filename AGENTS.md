@@ -6,7 +6,7 @@ This file orients AI agents working on Nisaba. Read it at the start of a session
 
 **Nisaba** is a local-first, Markdown-native knowledge base. It combines Obsidian-style file ownership with Notion-style collaboration and relational views. Self-hostable, no vendor lock-in.
 
-**Current state:** Planning a rebuild (December 2026). `apps/` and `packages/` hold the March 2026 prototype, whose sync layer and data model are being replaced. `spikes/` holds the tests behind the new design. See [docs/roadmap.md](docs/roadmap.md).
+**Current state:** Rebuild in progress (December 2026). Phases 1 to 3 are done: `crates/nisaba-core` (shared Rust core, native and WebAssembly), `crates/nisaba-server` (Loro sync server, vault mode, upstream sync), `apps/web` (web client) and `apps/desktop` (Tauri window running the server locally). The March 2026 prototype has been removed. `spikes/` holds the tests behind the design. See [docs/roadmap.md](docs/roadmap.md).
 
 ## Key Constraints
 
@@ -41,7 +41,7 @@ The `.agent/` folder contains project-specific guidance. **Read and apply** thes
 
 **What it does:** Bans generic AI UI (soft gradients, floating panels, oversized corners, hero sections in dashboards). Defines "normal" UI standards (Linear, Raycast, Stripe, GitHub style). Includes color palettes. Read before designing or implementing UI.
 
-## Tech Stack (Planned)
+## Tech Stack
 
 See [docs/architecture.md](docs/architecture.md). Core: one Rust library, built native and as WebAssembly. CRDT: Loro. Server: Rust, Axum, SQLite per workspace. Web: Svelte 5, CodeMirror 6, loro-codemirror. Desktop: Tauri 2 running the server locally (Electron as fallback).
 

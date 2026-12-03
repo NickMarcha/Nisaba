@@ -1,12 +1,15 @@
 <script lang="ts">
   import type { LoroDoc } from 'loro-crdt';
-  import Placeholder from '@nisaba/ui/Placeholder.svelte';
-  import logo from '@nisaba/ui/lib/nisaba-logo.svg?url';
+  import Placeholder from './components/Placeholder.svelte';
+  import logo from './lib/nisaba-logo.svg?url';
   import NoteList from './components/NoteList.svelte';
   import NoteEditor from './components/NoteEditor.svelte';
   import PropertiesPanel from './components/PropertiesPanel.svelte';
   import LinksPanel from './components/LinksPanel.svelte';
   import SearchResults from './components/SearchResults.svelte';
+  import SettingsPane from './components/SettingsPane.svelte';
+  import { ServerStatus } from './serverStatus.svelte.ts';
+  import { desktop, type DesktopState, type UpdateInfo } from './desktop.ts';
   import ViewPane from './views/ViewPane.svelte';
   import { LiveIndex } from './index/live.svelte.ts';
   import { VIEWS_DIR, emptyView, prefs } from './views/viewfile.ts';
@@ -14,7 +17,7 @@
   import type { Mode } from './types.ts';
   import { colorClassFor, getName, getServerUrl, setName, setServerUrl, type ServerSettings } from './settings.ts';
 
-  let { session, server, onRequestWrite }: { session: Session; server: ServerSettings; onRequestWrite: () => void } = $props();
+  let { session, server, app, onRequestWrite }: { session: Session; server: ServerSettings; app: DesktopState | null; onRequestWrite: () => void } = $props();
 
   // main.ts mounts a new App for every session, so these never change.
   // svelte-ignore state_referenced_locally
@@ -23,6 +26,8 @@
   const vault = session.vault;
   // svelte-ignore state_referenced_locally
   const live = new LiveIndex(session.indexer);
+  // svelte-ignore state_referenced_locally
+  const serverStatus = new ServerStatus(server);
   const readOnly = client.readOnly;
   const MODE_KEY = 'nisaba-web-editor-mode';
 
@@ -38,7 +43,8 @@
   let docId = $state<string | null>(null);
   let mode = $state<Mode>((localStorage.getItem(MODE_KEY) as Mode) || 'edit');
   // svelte-ignore state_referenced_locally
-  let section = $state<'notes' | 'views'>(viewId !== null ? 'views' : 'notes');
+  let section = $state<'notes' | 'views' | 'settings'>(viewId !== null ? 'views' : 'notes');
+  let update = $state<UpdateInfo | null>(null);
   let error = $state<string | null>(null);
   let serverInput = $state(getServerUrl());
   let nameInput = $state(getName());
@@ -70,8 +76,9 @@
     history.replaceState(null, '', `#view=${viewId ? encodeURIComponent(viewId) : 'all'}`);
   }
 
-  function showSection(s: 'notes' | 'views') {
-    if (s === 'views') showView(viewId ?? prefs.get<string>('last', ''));
+  function showSection(s: 'notes' | 'views' | 'settings') {
+    if (s === 'settings') section = 'settings';
+    else if (s === 'views') showView(viewId ?? prefs.get<string>('last', ''));
     else if (selectedId) select(selectedId);
     else section = 'notes';
   }
@@ -100,6 +107,7 @@
   $effect(() => {
     const offs = [
       () => live.destroy(),
+      () => serverStatus.stop(),
       vault.onFilesChange(() => (files = vault.files())),
       client.onStatus(() => {
         status = client.status;
@@ -194,6 +202,22 @@
     location.reload();
   }
 
+  // The desktop app looks for a new release once, a little after start.
+  $effect(() => {
+    if (!app) return;
+    const t = setTimeout(() => {
+      desktop.checkUpdate().then(
+        (u) => (update = u),
+        () => {},
+      );
+    }, 5000);
+    return () => clearTimeout(t);
+  });
+
+  const vaultName = $derived(app?.vault ? app.vault.split(/[\\/]/).filter(Boolean).pop() ?? app.vault : null);
+  const showSettings = $derived(!!app || !!serverStatus.vault || !!serverStatus.upstream);
+  const heldDeletes = $derived(serverStatus.vault?.paused_deletes.count ?? 0);
+
   const statusText = $derived.by(() => {
     if (status === 'unauthorized') return 'Wrong or missing token';
     if (status === 'failed') return statusDetail || 'The server refused the connection';
@@ -211,10 +235,17 @@
       <img src={logo} alt="" />
       <span>Nisaba</span>
     </div>
-    <form class="server" onsubmit={(e) => { e.preventDefault(); connect(); }}>
-      <input type="text" bind:value={serverInput} placeholder="Server, e.g. https://host#token=..." aria-label="Server address" />
-      <button type="submit">Connect</button>
-    </form>
+    {#if app}
+      <div class="vault-row">
+        <span class="vault-name" title={app.vault ?? ''} data-testid="vault-name">{vaultName}</span>
+        <button onclick={() => showSection('settings')} data-testid="switch-vault">Switch</button>
+      </div>
+    {:else}
+      <form class="server" onsubmit={(e) => { e.preventDefault(); connect(); }}>
+        <input type="text" bind:value={serverInput} placeholder="Server, e.g. https://host#token=..." aria-label="Server address" />
+        <button type="submit">Connect</button>
+      </form>
+    {/if}
     <div class="actions">
       <button class="new" onclick={createNote} disabled={readOnly} data-testid="new-note">New note</button>
     </div>
@@ -250,6 +281,9 @@
         <span>Your name</span>
         <input bind:value={nameInput} onchange={() => setName(nameInput)} title="Shown next to your cursor. Applies after a reload." />
       </label>
+      {#if showSettings}
+        <button class="settings-link" class:active={section === 'settings'} onclick={() => showSection('settings')} data-testid="open-settings">Settings</button>
+      {/if}
     </footer>
   </aside>
 
@@ -260,6 +294,26 @@
         <button onclick={onRequestWrite} data-testid="edit-here">Edit in this tab</button>
       </div>
     {/if}
+    {#if serverStatus.vault?.missing}
+      <div class="notice error" data-testid="vault-missing-notice">
+        <span>The vault folder {serverStatus.vault.vault} cannot be found. If it is on a removable drive, connect it again. Notes are kept, and changes are written to the folder when it is back.</span>
+      </div>
+    {/if}
+    {#if heldDeletes > 0 && section !== 'settings'}
+      <div class="notice" data-testid="held-deletes-notice">
+        <span>{heldDeletes} files disappeared from the vault folder at once. Nisaba has not deleted them from your notes yet.</span>
+        <button onclick={() => showSection('settings')}>Review</button>
+      </div>
+    {/if}
+    {#if update}
+      <div class="notice" data-testid="update-notice">
+        <span>Nisaba {update.version} is available (you have {update.current}).</span>
+        <span class="notice-actions">
+          <button onclick={() => desktop.installUpdate().catch((e) => (error = String(e)))}>Install and restart</button>
+          <button onclick={() => (update = null)}>Later</button>
+        </span>
+      </div>
+    {/if}
     {#if error}
       <div class="notice error">
         <span>{error}</span>
@@ -267,7 +321,9 @@
       </div>
     {/if}
 
-    {#if section === 'views'}
+    {#if section === 'settings'}
+      <SettingsPane status={serverStatus} {app} />
+    {:else if section === 'views'}
       {#if viewId && !viewEntry}
         <Placeholder message={live.state === 'ready' ? 'This view no longer exists.' : 'Loading the index'} />
       {:else}
@@ -338,6 +394,43 @@
     gap: 6px;
     padding: 8px 12px;
     border-bottom: 1px solid #2a2a2a;
+  }
+
+  .vault-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 12px;
+    border-bottom: 1px solid #2a2a2a;
+  }
+
+  .vault-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #a1a1aa;
+    font-size: 13px;
+  }
+
+  .settings-link {
+    align-self: flex-start;
+    padding: 0;
+    color: #a1a1aa;
+    background: none;
+    border: none;
+  }
+
+  .settings-link:hover:not(:disabled),
+  .settings-link.active {
+    color: #f5f5f5;
+    background: none;
+  }
+
+  .notice-actions {
+    display: flex;
+    gap: 6px;
   }
 
   .server input,
