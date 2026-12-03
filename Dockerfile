@@ -10,13 +10,13 @@ FROM --platform=$BUILDPLATFORM rust:1-bookworm AS core-wasm
 RUN rustup target add wasm32-unknown-unknown
 # The wasm-bindgen CLI has to match the wasm-bindgen crate in Cargo.lock.
 COPY crates/nisaba-core/Cargo.lock /tmp/core.lock
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     v=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' /tmp/core.lock) \
  && cargo install wasm-bindgen-cli --version "$v" --locked
 WORKDIR /src
 COPY crates/nisaba-core crates/nisaba-core
 WORKDIR /src/crates/nisaba-core
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/crates/nisaba-core/target \
     cargo build --release --locked --target wasm32-unknown-unknown --features wasm \
  && wasm-bindgen --target web --out-dir /out --out-name nisaba_core \
@@ -44,7 +44,7 @@ COPY crates/nisaba-core crates/nisaba-core
 COPY crates/nisaba-server/Cargo.toml crates/nisaba-server/Cargo.lock crates/nisaba-server/
 COPY crates/nisaba-server/src crates/nisaba-server/src
 WORKDIR /src/crates/nisaba-server
-RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/src/crates/nisaba-server/target     cargo build --release --locked --bin nisaba-server  && cp target/release/nisaba-server /usr/local/bin/
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked     --mount=type=cache,target=/src/crates/nisaba-server/target     cargo build --release --locked --bin nisaba-server  && cp target/release/nisaba-server /usr/local/bin/
 
 # --- runtime ---
 FROM debian:bookworm-slim
