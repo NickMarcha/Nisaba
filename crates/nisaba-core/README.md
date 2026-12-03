@@ -30,8 +30,10 @@ The web client builds the WebAssembly module and its JavaScript bindings with `n
 | `fts_query(text) -> Option<String>` | Turns what a user typed into an FTS5 query: each word as a prefix, all must match. |
 | `query::{SEARCH_SQL, BACKLINKS_SQL, OUTLINKS_SQL}` | Search with snippets, links to a record and links from it. A link resolves to a record by file name, or by path with or without `.md`, ignoring case. |
 | `parse_schema(&props) -> Option<Schema>` | Reads a `type: schema` file. |
-| `parse_view(&props) -> Option<View>`, `parse_filter(text)` | Reads a `type: view` file and one filter line. |
+| `parse_view(&props) -> Option<View>`, `parse_filter(text)` | Reads a `type: view` file (format version 1, or the provisional format before it) and one condition. |
+| `view_props(&view) -> Props` | The frontmatter of a view file in format version 1. `OLD_VIEW_KEYS` lists the provisional format's keys to remove when saving. |
 | `view_sql(&view) -> SqlQuery` | The records a view shows, filtered and sorted, as SQL with parameters. |
+| `plan_list(&current, &want) -> ListPlan` | The edits that put a list property in a given order: values to switch off, and values to give a position. `key_between`, `keys_between` and `sort_entries` are the position keys and the list order behind it. |
 | `new_id() -> String` | A new record id. |
 
 All result types implement serde's `Serialize` and `Deserialize`.
@@ -43,6 +45,18 @@ All result types implement serde's `Serialize` and `Deserialize`.
 A value that is or contains a YAML mapping, such as `author: {name: Ana}`, is outside the data model. It is kept as `PropValue::Yaml` holding block YAML in the normalised style, so the data survives a round trip. Hosts can store the text as an opaque value.
 
 In serialised form (JSON, or JavaScript objects from the bindings) values are plain strings, numbers, booleans, null and arrays, and `Yaml` is `{"$yaml": "..."}`. Integers beyond ±2^53 are written as floats there, since a JavaScript number cannot hold them.
+
+### List order
+
+Hosts store a list property as one entry per value with an on/off flag and a position key, and the list is the entries that are on, sorted by position and then by value (byte order). Position keys are strings over `0-9A-Za-z` that never end in `0`, so `key_between(lo, hi)` always finds one between two others. They are generated without randomness, so two devices inserting at the same place get the same key and the value breaks the tie.
+
+`plan_list(current, want)` takes the entries that are on (`ListEntry { value, pos }`) and the list as it should be. Values not wanted are switched off. If the remaining values are already in order and nothing is added, that is all, so reading a list back in its own order makes no edits. Otherwise the longest run of values already in order keeps its positions and the others get keys between their neighbours. When there is no room, as between two values with the same key, every value gets a new key. An entry without a position (`pos: ""`, from documents written before lists kept their order) sorts first and gets a key only when a plan needs one.
+
+`apps/web/src/sync/order.ts` is the same code in TypeScript; the web tests compare the two on random lists.
+
+### Saved views
+
+A view file has `type: view` and `nisaba_view: 1`, with `name`, `layout`, `filter`, `columns`, `sort`, `group_by` and `date_property` as top-level keys. `filter` is a condition such as `status != done`, or a group `all`, `any` or `not` holding conditions and groups. It is a nested map in YAML, so it is a `PropValue::Yaml` value; `view_props` writes it in the normalised style that `parse` gives back, so a host that stores it and re-reads the file sees no change. See [docs/architecture.md](../../docs/architecture.md#schemas-and-views) for the format.
 
 ### Errors
 

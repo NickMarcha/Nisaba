@@ -1,9 +1,9 @@
-// Saved views as files: `.nisaba/views/<name>.md` with the fields described
-// in nisaba-core's view module (crates/nisaba-core/src/view.rs). The index
-// parses them; this file writes them and holds helpers the view components
-// share.
-import type { PropValue, Props } from '../sync/docmodel.ts';
-import type { Filter, FilterOp, PropertyDef, PropertyType, Row, Schema, View } from '../index/types.ts';
+// Saved views as files: `.nisaba/views/<name>.md` in the format described in
+// nisaba-core's view module (crates/nisaba-core/src/view.rs). The index
+// parses them and writes their frontmatter (`viewProps` in the worker); this
+// file holds helpers the view components share.
+import type { PropValue } from '../sync/docmodel.ts';
+import type { Filter, FilterNode, FilterOp, PropertyDef, PropertyType, Row, Schema, View } from '../index/types.ts';
 
 export const VIEWS_DIR = '.nisaba/views/';
 
@@ -22,31 +22,38 @@ export const FILTER_OPS: { op: FilterOp; symbol: string; label: string }[] = [
 
 export const takesValue = (op: FilterOp) => op !== 'empty' && op !== 'not_empty';
 
-/** A filter as the view file holds it (as `Filter::to_text` in Rust). */
+/** A condition as the view file holds it (as `Filter::to_text` in Rust). */
 export function filterText(f: Filter): string {
   const symbol = FILTER_OPS.find((o) => o.op === f.op)!.symbol;
   return takesValue(f.op) ? `${f.property} ${symbol} ${f.value ?? ''}` : `${f.property} ${symbol}`;
 }
 
-export const sortText = (view: View) => view.sort.map((s) => `${s.property} ${s.descending ? 'desc' : 'asc'}`).join(', ');
-
-/** The frontmatter of a view file, without `id`. Empty fields are left out. */
-export function viewProps(view: View): Props {
-  const p: Props = { type: 'view', layout: view.layout };
-  if (view.name) p.name = view.name;
-  if (view.filters.length) p.filters = view.filters.map(filterText);
-  if (view.order.length) p.order = view.order.join(', ');
-  if (view.sort.length) p.sort = sortText(view);
-  if (view.group_by) p.group_by = view.group_by;
-  if (view.date_property) p.date_property = view.date_property;
-  return p;
+/** A filter in one line, for showing: `status != done`, `any(a == 1, b == 2)`. */
+export function nodeText(n: FilterNode): string {
+  if ('cond' in n) return filterText(n.cond);
+  const [kind, items] = 'all' in n ? ['all', n.all] : 'any' in n ? ['any', n.any] : ['not', n.not];
+  return `${kind}(${items.map(nodeText).join(', ')})`;
 }
 
+/**
+ * The top of a filter as a group the toolbar can edit: `all` or `any` with
+ * its items. A condition or a `not` group on its own becomes the one item of
+ * an `all` group.
+ */
+export function topGroup(n: FilterNode): { kind: 'all' | 'any'; items: FilterNode[] } {
+  if ('all' in n) return { kind: 'all', items: n.all };
+  if ('any' in n) return { kind: 'any', items: n.any };
+  return { kind: 'all', items: [n] };
+}
+
+export const makeGroup = (kind: 'all' | 'any', items: FilterNode[]): FilterNode => (kind === 'all' ? { all: items } : { any: items });
+
 export const emptyView = (name: string | null = null): View => ({
+  version: 1,
   name,
   layout: 'table',
-  filters: [],
-  order: [],
+  filter: { all: [] },
+  columns: [],
   sort: [],
   group_by: null,
   date_property: null,

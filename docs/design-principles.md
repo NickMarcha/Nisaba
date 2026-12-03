@@ -134,7 +134,8 @@ Schemas carry a `version` field so migrations can be traced.
 | **Markdown copy on the server always on** | Users who only use the web client should own plain files too. This was optional in the original design. |
 | **MCP before built-in agents** | Users of comparable tools value bringing their own agent most. Anytype, Outline and Notion ship official MCP servers. |
 | **Sandboxed iframes for script HTML; plugins later** | Sanitise inline HTML. Scripts run in an iframe with no same-origin access. Plugins wait until the data model is stable, because a plugin API freezes what is under it. Obsidian's experience shows a sandbox cannot be added later. |
-| **Saved views modelled on Obsidian Bases (provisional, open for confirmation)** | A view is a `.md` file in `.nisaba/views/` with `type: view` and Bases field names (`filters`, `order`, `sort`, `group_by`, `layout`), so a converter to `.base` files stays simple and the files merge like other records. Not Bases syntax itself: one view per file, `order` and `sort` are comma-separated text because lists are sets in the document, and filters are a flat list of `property op value` with no formulas. See [Architecture](architecture.md#schemas-and-views). |
+| **List properties keep their order** | Lists were sets in the document and were written sorted, so `authors: [Smith, Adams]` became `[Adams, Smith]` on the next write, and files did not stay as people wrote them. Each value now has a position key (fractional indexing) next to its on/off flag, so values still merge one by one and the list keeps its order. Documents from before read sorted, as they did, and get positions only when edited. See [Architecture](architecture.md#list-order). |
+| **Saved views in Nisaba's own format, version 1** | A view is a `.md` file in `.nisaba/views/` with `type: view` and `nisaba_view: 1`, one setting per top-level key so different settings merge. `columns` and `sort` are ordered YAML lists. `filter` is a tree of `all`/`any`/`not` groups with readable conditions such as `status != done`, stored as one value. The format is not tied to Obsidian Bases; a `.base` converter can come later. Replaces the provisional format modelled on Bases, which is still read and is rewritten on the next save. See [Architecture](architecture.md#schemas-and-views). |
 
 ### Kept from March 2026
 
@@ -159,6 +160,8 @@ Schemas carry a `version` field so migrations can be traced.
 | Merge external edits through an in-app confirm view | Automatic line-level merge, notices only for same-field conflicts |
 | Schemas under `vault/schemas/{core,plugin,userdefined}/` | `.nisaba/schemas/`. Plugin schemas wait for the plugin system. |
 | Git as the backup mechanism | Server-side history, plus the always-on Markdown copy, which can be a git mirror |
+| List properties as sets, written sorted | Lists that keep their order, with a position per value |
+| Saved views modelled on Obsidian Bases (provisional): `filters`, `order` and `sort` as text | Nisaba's own view format, version 1 |
 
 ## Options considered
 

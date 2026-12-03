@@ -27,16 +27,21 @@ export interface Filter {
   value: string | null;
 }
 
+/** A view's filter: a condition, or a group whose items all match, any matches, or none matches. */
+export type FilterNode = { cond: Filter } | { all: FilterNode[] } | { any: FilterNode[] } | { not: FilterNode[] };
+
 export interface SortKey {
   property: string;
   descending: boolean;
 }
 
 export interface View {
+  /** `nisaba_view` from the file; 0 for the provisional format, which is rewritten on save. */
+  version: number;
   name: string | null;
   layout: Layout;
-  filters: Filter[];
-  order: string[];
+  filter: FilterNode;
+  columns: string[];
   sort: SortKey[];
   group_by: string | null;
   date_property: string | null;
@@ -113,6 +118,7 @@ export interface Requests {
   keys: [null, string[]];
   ofType: [{ type: string }, { id: string; path: string; name: string; title: string | null }[]];
   parseFilter: [{ text: string }, Filter];
+  viewProps: [{ view: View }, { props: Props; remove: string[] }];
   close: [null, null];
 }
 

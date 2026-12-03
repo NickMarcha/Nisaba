@@ -239,6 +239,28 @@ pub(crate) fn yaml_map_entries(yaml: &str) -> Option<Vec<(String, PropValue)>> {
     }
 }
 
+/// The items of a YAML sequence, such as the text of a [`PropValue::Yaml`]
+/// holding a list of maps, converted the same way. `None` when the text is
+/// not a sequence.
+pub(crate) fn yaml_seq_items(yaml: &str) -> Option<Vec<PropValue>> {
+    match yaml_to_node(load_one(yaml).ok()??).ok()? {
+        Node::Seq(items) => Some(items.into_iter().map(Node::into_prop).collect()),
+        _ => None,
+    }
+}
+
+/// A mapping as the text of a [`PropValue::Yaml`], in the normalised style
+/// that `parse` gives for the same mapping in a file.
+pub(crate) fn map_yaml_text(entries: &[(String, PropValue)]) -> String {
+    let node = Node::Map(
+        entries
+            .iter()
+            .map(|(k, v)| (k.clone(), Node::from_prop(v)))
+            .collect(),
+    );
+    yaml_text(&node)
+}
+
 fn yaml_to_props(yaml: &str) -> Result<Props, ParseError> {
     let Some(doc) = load_one(yaml)? else {
         return Ok(Props::new());

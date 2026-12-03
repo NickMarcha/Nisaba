@@ -9,7 +9,7 @@
   import SearchResults from './components/SearchResults.svelte';
   import ViewPane from './views/ViewPane.svelte';
   import { LiveIndex } from './index/live.svelte.ts';
-  import { VIEWS_DIR, emptyView, prefs, viewProps } from './views/viewfile.ts';
+  import { VIEWS_DIR, emptyView, prefs } from './views/viewfile.ts';
   import type { Session } from './session.ts';
   import type { Mode } from './types.ts';
   import { colorClassFor, getName, getServerUrl, setName, setServerUrl, type ServerSettings } from './settings.ts';
@@ -76,8 +76,17 @@
     else section = 'notes';
   }
 
-  function newView() {
-    const made = attempt(() => vault.create(`${VIEWS_DIR}New view.md`, '', viewProps(emptyView('New view'))));
+  async function newView() {
+    // The index worker has the core, which writes a view file's frontmatter.
+    const props = await live.call('viewProps', { view: emptyView('New view') }).then(
+      (r) => r.props,
+      (e) => {
+        error = e instanceof Error ? e.message : String(e);
+        return null;
+      },
+    );
+    if (!props) return;
+    const made = attempt(() => vault.create(`${VIEWS_DIR}New view.md`, '', props));
     if (made) showView(made.id);
   }
 

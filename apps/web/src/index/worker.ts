@@ -322,6 +322,7 @@ const handlers: { [M in Method]: (arg: Requests[M][0]) => Requests[M][1] | Promi
       [type],
     ) as Requests['ofType'][1],
   parseFilter: ({ text }) => core.parseFilter(text) as Filter,
+  viewProps: ({ view }) => ({ props: core.viewProps(view) as Props, remove: core.oldViewKeys() as string[] }),
   close: () => {
     clearStatements();
     db?.close();

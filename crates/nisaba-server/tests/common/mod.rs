@@ -480,13 +480,31 @@ impl Client {
         .await;
     }
 
-    /// Add a value to a list property such as `tags`.
+    /// Add a value at the end of a list property such as `tags`.
     pub async fn add_to_list(&mut self, id: &str, key: &str, value: &str) {
-        let (key, value) = (format!("set:{key}"), value.to_string());
+        let (key, value) = (key.to_string(), value.to_string());
         self.edit(id, move |d| {
-            d.get_map(key.as_str()).insert(&value, true).unwrap();
+            let mut items = nisaba_server::docmodel::list(d, &key);
+            items.push(value);
+            nisaba_server::docmodel::set_list(d, &key, &items);
         })
         .await;
+    }
+
+    /// Set a list property to these values, in this order, as the
+    /// properties form does.
+    pub async fn set_list(&mut self, id: &str, key: &str, values: &[&str]) {
+        let key = key.to_string();
+        let values: Vec<String> = values.iter().map(|s| s.to_string()).collect();
+        self.edit(id, move |d| {
+            nisaba_server::docmodel::set_list(d, &key, &values)
+        })
+        .await;
+    }
+
+    /// The values of a list property, in order.
+    pub fn list(&self, id: &str, key: &str) -> Vec<String> {
+        nisaba_server::docmodel::list(&self.docs[id], key)
     }
 
     /// Replace the body line by line, as an import from a file does.

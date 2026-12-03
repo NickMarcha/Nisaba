@@ -99,6 +99,7 @@ From `spikes/loro-offline/`:
 | `variant-line.js`: two rewrites of one sentence, imported line by line | `line_import_keeps_both_rewrites_of_one_sentence` |
 | `variant-lww.js`: the same property set on both sides | `same_property_set_on_both_sides_is_detected_and_converges` |
 | Results table: concurrent tag additions | `concurrent_tag_additions_are_all_kept` |
+| Lists keep their order: a move and an insert on two offline clients and an addition on disk | `list_order_from_two_offline_clients_and_disk_converges` |
 
 Section 6 of `scenario.js` (two devices seeding one file doubles the body) is what G1 and G2 test against. Section 7 (delete versus edit) is the D checks. `scale.js` measures Loro alone and is not ported.
 

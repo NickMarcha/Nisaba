@@ -61,13 +61,23 @@ Each file has one [Loro](https://loro.dev) document with:
 |---|---|---|
 | `body` (text) | Everything after the frontmatter | Character-level merge |
 | `props` (map) | Scalar properties such as `status`, `due`, `owner` | Per key. When two people set the same key, the app picks the later edit by wall-clock time and shows a notice. |
-| `set:<key>` (map per list property) | List properties such as `tags`, `relations`. Each value maps to true or false. | Per value, so two people adding different tags both keep theirs |
+| `set:<key>` (map per list property) | List properties such as `tags`, `authors`. Each value maps to `{on, pos}`: whether it is in the list, and a position key. | Per value, so two people adding different tags both keep theirs, and a removal on one side and an addition on the other both apply. The list keeps its order. |
 
 Loro's own rule for concurrent map writes orders them by a logical clock, not by time, so the person with more history wins. The app stores a timestamp with each property value and resolves by time instead.
 
+#### List order
+
+A list is the values that are on, sorted by position key and then by value. Position keys are fractional indexes: short strings over `0-9A-Za-z` with a key between any two others, so inserting or moving a value changes only that value's position. The core works out the edits (`plan_list` in `crates/nisaba-core/src/order.rs`): values that are already in order keep their positions, and the others get positions between their neighbours. Unchanged order makes no edits.
+
+Keys are generated without randomness, so two people who insert at the same place offline get the same key, and the value decides the order. Each value's entry is a Loro mergeable map, so two people adding or moving the same value write to one entry: a move on one side and a removal on the other ends with the value removed.
+
+Documents written before lists kept their order hold `true` or `false` per value. `true` counts as a position that sorts first, so those lists read sorted, as before, and the file does not change. An entry gets a position only when an edit needs one, such as a reorder or an insert before it.
+
 ### Writing the file
 
-The file is a deterministic projection of the document. `id` comes first, the other keys follow in sorted order, YAML is written in one normalised style, and line endings are LF. YAML comments in frontmatter do not survive. Re-reading a file the app wrote produces no edits, which the spike confirmed.
+The file is a deterministic projection of the document. `id` comes first, the other keys follow in sorted order, YAML is written in one normalised style, and line endings are LF. Lists are written in their order in the document, which is the order the file had when it was read: `authors: [Smith, Adams]` stays `Smith, Adams`. YAML comments in frontmatter do not survive. Re-reading a file the app wrote produces no edits, which the spike confirmed.
+
+An edit to a file from another program that changes the order of a list moves the values that changed place. Values added in the file get positions between their neighbours in the file.
 
 Property values use formats that Obsidian's Properties panel also reads: quoted `"[[links]]"`, YAML lists, ISO dates. The vault stays useful when opened in Obsidian or any other Markdown editor.
 
@@ -104,31 +114,42 @@ properties:
 
 Property types are `text`, `number`, `date`, `select`, `multi_select`, `relation` and `checkbox`. A property can also be written as `release_date: date` when it needs no options.
 
-Saved views live in `.nisaba/views/`. **The format is provisional** (December 2026) and open for confirmation. It takes its field names from [Obsidian Bases](https://help.obsidian.md/bases/syntax) so that converting to and from `.base` files stays simple, but it is a Markdown file with frontmatter like every other record, and each setting is a top-level key so that two people changing different settings merge cleanly:
+Saved views live in `.nisaba/views/`, one view per file, in Nisaba's own format. A view is a Markdown file with frontmatter like every other record, and each setting is a top-level key, so two people changing different settings merge cleanly. `nisaba_view` is the format version:
 
 ```yaml
 ---
+nisaba_view: 1
 type: view
 name: Topic board
 layout: kanban                  # table, kanban or calendar
-filters:                        # every filter must match
-  - type == topic
-  - status != done
-order: file.name, status, owner # visible properties, in order
-sort: release_date asc, file.name asc
+filter:
+  all:
+    - type == topic
+    - any:
+        - status != done
+        - priority >= 3
+columns:                        # visible properties, in order
+  - file.name
+  - status
+  - owner
+sort:
+  - release_date desc
+  - file.name asc
 group_by: status                # kanban columns
 date_property: release_date     # calendar
 ---
 ```
 
-Differences from Bases:
+- `columns` and `sort` are lists and keep their order (see [List order](#list-order)). A sort item is a property, then `asc` or `desc`.
+- `filter` is a group: `all` (every item matches), `any` (at least one) or `not` (none). Items are conditions or other groups. A single condition can be written as text, and a plain list counts as `all`. An empty group filters nothing out.
+- A condition is `property op value` with `==`, `!=`, `>`, `>=`, `<`, `<=`, `contains`, `!contains`, `is empty` or `is not empty`. A number compares as a number, anything else as text, so ISO dates compare in date order. On a list property `==` matches any item. There is no formula language.
+- Besides frontmatter keys, conditions and sort can use `file.name`, `file.path`, `file.folder` and `file.tags`.
 
-- `order` and `sort` are comma-separated text. Lists of plain values are sets in the document (they merge per value and are written sorted), so a YAML list would lose its order.
-- Filters are a flat list that must all match, written `property op value` with `==`, `!=`, `>`, `>=`, `<`, `<=`, `contains`, `!contains`, `is empty` and `is not empty`. Bases has nested `and`/`or`/`not` and a formula language; neither is supported.
-- One view per file. A `.base` file can hold several.
-- Besides frontmatter keys, filters and sort can use `file.name`, `file.path`, `file.folder` and `file.tags`, as in Bases.
+The filter is a nested value, so the document stores it as one value and replaces it whole when it is edited. If two people edit the filter of one view at the same time, the later edit wins, and history has the other. The file writes it in the same normalised YAML that reading it back produces, so re-reading the file makes no edits.
 
-The core library parses view files and turns them into SQL (`crates/nisaba-core/src/view.rs`), so every host runs the same query.
+Files without `nisaba_view` are in the provisional format used before version 1, which had `filters` as a flat list and `order` and `sort` as comma-separated text. They are still read, and the first change to such a view from the app writes the whole file in version 1.
+
+The core library parses view files, writes their frontmatter (`view_props`) and turns them into SQL (`crates/nisaba-core/src/view.rs`), so every host runs the same query and writes the same file. Importing and exporting Obsidian `.base` files could be added later as a converter; the format does not depend on Bases.
 
 ### Index
 

@@ -939,12 +939,75 @@ async fn concurrent_tag_additions_are_all_kept() {
     eventually("disk edit imported", || srv.bridge_updates() > sent).await;
 
     converge(&mut [&mut a, &mut b], &[srv.endpoint("server")]).await;
+    // Both clients appended at the same place, so the value decides.
     assert!(
         a.markdown("t1")
-            .contains("tags:\n  - ai\n  - notion\n  - outage\n  - rust\n  - tooling\n"),
+            .contains("tags:\n  - ai\n  - rust\n  - tooling\n  - notion\n  - outage\n"),
         "{}",
         a.markdown("t1")
     );
+    srv.stop().await;
+}
+
+/// List order with two offline clients and an edit on disk: one client moves
+/// a value, the other removes one and inserts another, and the file gets a
+/// value added at the end. Every change applies, the order is the same
+/// everywhere, and writing the merged file back makes no edits.
+#[tokio::test(flavor = "multi_thread")]
+async fn list_order_from_two_offline_clients_and_disk_converges() {
+    let mut srv = TestServer::vault().await;
+    let v = srv.dir().to_path_buf();
+    let (mut a, mut b) = (srv.client("a"), srv.client("b"));
+    a.connect().await.unwrap();
+    b.connect().await.unwrap();
+    a.create(
+        "l1",
+        "paper.md",
+        "---\nid: l1\nauthors: [Smith, Adams, Lee]\n---\nBody.\n",
+    )
+    .await;
+    let want = a.markdown("l1");
+    assert!(
+        want.contains("authors:\n  - Smith\n  - Adams\n  - Lee\n"),
+        "{want}"
+    );
+    eventually("paper.md written", || {
+        read(&v, "paper.md").as_deref() == Some(want.as_str())
+    })
+    .await;
+    until(&mut b, "b has l1", |c| c.has("l1")).await;
+    a.disconnect().await;
+    b.disconnect().await;
+    a.set_list("l1", "authors", &["Lee", "Smith", "Adams"])
+        .await;
+    b.set_list("l1", "authors", &["Smith", "Baker", "Lee"])
+        .await;
+    let sent = srv.bridge_updates();
+    write(
+        &v,
+        "paper.md",
+        &want.replace("  - Lee\n", "  - Lee\n  - Young\n"),
+    );
+    eventually("disk edit imported", || srv.bridge_updates() > sent).await;
+
+    converge(&mut [&mut a, &mut b], &[srv.endpoint("server")]).await;
+    assert_eq!(a.list("l1", "authors"), ["Lee", "Smith", "Baker", "Young"]);
+    let merged = a.markdown("l1");
+    assert!(
+        merged.contains("authors:\n  - Lee\n  - Smith\n  - Baker\n  - Young\n"),
+        "{merged}"
+    );
+    eventually("merged file on disk", || {
+        read(&v, "paper.md").as_deref() == Some(merged.as_str())
+    })
+    .await;
+    // The file as written reads back with no edits.
+    srv.flush().await;
+    let sent = srv.bridge_updates();
+    write(&v, "paper.md", &merged);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    srv.flush().await;
+    assert_eq!(srv.bridge_updates(), sent, "echo");
     srv.stop().await;
 }
 

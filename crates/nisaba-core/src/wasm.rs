@@ -170,3 +170,27 @@ pub fn parse_filter(text: &str) -> Result<JsValue, JsError> {
         Err(e) => Err(JsError::new(&e)),
     }
 }
+
+/// `{remove, place: [{value, pos}]}`: the edits that make a list property
+/// `want`, given its entries that are on, as `[{value, pos}]`.
+#[wasm_bindgen(js_name = planList)]
+pub fn plan_list(current: JsValue, want: JsValue) -> Result<JsValue, JsError> {
+    let current: Vec<crate::ListEntry> = from_js(current)?;
+    let want: Vec<String> = from_js(want)?;
+    to_js(&crate::plan_list(&current, &want))
+}
+
+/// The frontmatter of a view file in format version 1, from a view object
+/// as returned by `parseView`. Nested values are `{$yaml}` in the normalised
+/// style, so writing them to a document and reading the file back match.
+#[wasm_bindgen(js_name = viewProps)]
+pub fn view_props(view: JsValue) -> Result<JsValue, JsError> {
+    let view: crate::View = from_js(view)?;
+    to_js(&crate::view_props(&view))
+}
+
+/// Keys of the provisional view format to remove when a view is saved.
+#[wasm_bindgen(js_name = oldViewKeys)]
+pub fn old_view_keys() -> Vec<String> {
+    crate::OLD_VIEW_KEYS.iter().map(|s| s.to_string()).collect()
+}

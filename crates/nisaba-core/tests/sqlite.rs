@@ -235,49 +235,64 @@ fn run_view(c: &Connection, md: &str) -> Vec<String> {
 #[test]
 fn views() {
     let c = vault();
-    let v = |body: &str| run_view(&c, &format!("---\ntype: view\n{body}---\n"));
+    let v = |body: &str| run_view(&c, &format!("---\nnisaba_view: 1\ntype: view\n{body}---\n"));
     // No filters: everything outside .nisaba/, by path.
     assert_eq!(v(""), ["p1", "t3", "t2", "t1"]);
-    assert_eq!(v("filters: [type == topic]\n"), ["t3", "t2", "t1"]);
-    assert_eq!(
-        v("filters: [type == topic, status != done]\n"),
-        ["t3", "t1"]
-    );
+    assert_eq!(v("filter: [type == topic]\n"), ["t3", "t2", "t1"]);
+    assert_eq!(v("filter: [type == topic, status != done]\n"), ["t3", "t1"]);
     // Numbers compare as numbers: 10 > 2.
-    assert_eq!(v("filters: [priority > 3]\n"), ["t2"]);
+    assert_eq!(v("filter: [priority > 3]\n"), ["t2"]);
     assert_eq!(
-        v("filters: [priority >= 2]\nsort: priority desc\n"),
+        v("filter: [priority >= 2]\nsort: priority desc\n"),
         ["t2", "t1"]
     );
     // Dates compare as text, which is date order.
-    assert_eq!(v("filters: [release_date < 2026-12-01]\n"), ["t2"]);
+    assert_eq!(v("filter: [release_date < 2026-12-01]\n"), ["t2"]);
     // A list property matches on any item.
-    assert_eq!(v("filters: [tags == ai]\n"), ["t1"]);
+    assert_eq!(v("filter: [tags == ai]\n"), ["t1"]);
     assert_eq!(
-        v("filters: [tags contains tool]\nsort: file.name\n"),
+        v("filter: [tags contains tool]\nsort: file.name\n"),
         ["t2", "t1"]
     );
-    assert_eq!(v("filters: [owner is not empty]\n"), ["t1"]);
-    assert_eq!(
-        v("filters: [type == topic, owner is empty]\n"),
-        ["t3", "t2"]
-    );
-    assert_eq!(v("filters: [file.folder == people]\n"), ["p1"]);
-    assert_eq!(v("filters: [file.name contains notion]\n"), ["t1"]);
-    assert_eq!(v("filters: [file.tags == idea]\n"), ["t3"]);
-    assert_eq!(v("filters: [file.tags == '#ai']\n"), ["t1"]);
+    assert_eq!(v("filter: [owner is not empty]\n"), ["t1"]);
+    assert_eq!(v("filter: [type == topic, owner is empty]\n"), ["t3", "t2"]);
+    assert_eq!(v("filter: [file.folder == people]\n"), ["p1"]);
+    assert_eq!(v("filter: [file.name contains notion]\n"), ["t1"]);
+    assert_eq!(v("filter: [file.tags == idea]\n"), ["t3"]);
+    assert_eq!(v("filter: [file.tags == '#ai']\n"), ["t1"]);
     // Missing sort values go last, whatever the direction.
     assert_eq!(
-        v("filters: [type == topic]\nsort: release_date desc\n"),
+        v("filter: [type == topic]\nsort: release_date desc\n"),
         ["t1", "t2", "t3"]
     );
     assert_eq!(
-        v("filters: [type == topic]\nsort: release_date asc\n"),
+        v("filter: [type == topic]\nsort: release_date asc\n"),
         ["t2", "t1", "t3"]
     );
     assert_eq!(
-        v("filters: [type == topic]\nsort: status\n"),
+        v("filter: [type == topic]\nsort: status\n"),
         ["t2", "t1", "t3"]
+    );
+    // Groups: any, not, and nesting.
+    assert_eq!(
+        v("filter:\n  any: [priority > 3, file.tags == idea]\n"),
+        ["t3", "t2"]
+    );
+    assert_eq!(
+        v("filter:\n  all:\n    - type == topic\n    - not: [status == done, owner is not empty]\n"),
+        ["t3"]
+    );
+    assert_eq!(
+        v("filter:\n  all:\n    - file.folder != people\n    - any:\n        - tags == ai\n        - priority >= 10\n"),
+        ["t2", "t1"]
+    );
+    // The provisional format still reads.
+    assert_eq!(
+        run_view(
+            &c,
+            "---\ntype: view\nfilters: [type == topic, status != done]\norder: file.name, status\nsort: file.name\n---\n"
+        ),
+        ["t3", "t1"]
     );
 }
 
@@ -287,7 +302,7 @@ fn views() {
 #[test]
 fn view_filters_are_not_correlated() {
     let c = vault();
-    let md = "---\ntype: view\nfilters: [type == topic, status != done, file.tags == ai]\nsort: n asc\n---\n";
+    let md = "---\nnisaba_view: 1\ntype: view\nfilter:\n  all:\n    - type == topic\n    - any: [status != done, file.tags == ai]\nsort: [n asc]\n---\n";
     let q = view_sql(&parse_view(&parse(md).props).unwrap());
     let params: Vec<rusqlite::types::Value> = q
         .params

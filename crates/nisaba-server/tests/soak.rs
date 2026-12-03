@@ -143,10 +143,28 @@ async fn client_op(
             c.set_prop(&id, "status", &v).await;
             format!("status {v} on {id}")
         }
-        58..=67 => {
+        58..=62 => {
             let t = rng.word().to_string();
             c.add_to_list(&id, "tags", &t).await;
             format!("tag {t} on {id}")
+        }
+        63..=67 => {
+            // Move one tag to another place, or drop one.
+            let mut tags = c.list(&id, "tags");
+            if tags.is_empty() {
+                return format!("no tags to move on {id}");
+            }
+            let t = tags.remove(rng.below(tags.len()));
+            if rng.chance(75) {
+                tags.insert(rng.below(tags.len() + 1), t.clone());
+                let order: Vec<&str> = tags.iter().map(String::as_str).collect();
+                c.set_list(&id, "tags", &order).await;
+                format!("move tag {t} on {id}: {tags:?}")
+            } else {
+                let order: Vec<&str> = tags.iter().map(String::as_str).collect();
+                c.set_list(&id, "tags", &order).await;
+                format!("untag {t} on {id}")
+            }
         }
         68..=74 => {
             let line = rng.line();
@@ -211,6 +229,21 @@ fn vault_op(rng: &mut Rng, v: &Path) -> String {
                 }
             }
             parsed.body = lines.concat();
+            if rng.chance(25) {
+                // Add a tag, or move the last one to the front.
+                use nisaba_core::PropValue;
+                let mut tags = match parsed.props.get("tags") {
+                    Some(PropValue::List(items)) => items.clone(),
+                    _ => Vec::new(),
+                };
+                if tags.len() > 1 && rng.chance(60) {
+                    let last = tags.pop().expect("two or more");
+                    tags.insert(0, last);
+                } else {
+                    tags.push(PropValue::String(rng.word().to_string()));
+                }
+                parsed.props.insert("tags".into(), PropValue::List(tags));
+            }
             if rng.chance(25) {
                 let s = rng.pick(&["draft", "review", "done"]).to_string();
                 parsed

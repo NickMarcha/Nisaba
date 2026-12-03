@@ -6,7 +6,7 @@
 //                                              CHROME_PATH=/path/to/chrome for an executable. See launchBrowser().
 //
 // Sections:
-//   M  the TypeScript doc model against the server's Rust projection (Node client, no browser)
+//   M  the TypeScript doc model against the server's Rust projection, list order included (Node clients, no browser)
 //   A  editor: concurrent typing, remote cursors, undo (spike checks A1-A4)
 //   B  offline: reload offline keeps text, reconnect converges (B0-B3)
 //   C  editor stays equal to the doc after an import that changed body and properties (C2c)
@@ -25,6 +25,7 @@ import { SyncClient } from '../src/sync/client.ts';
 import { MemoryStorage } from '../src/sync/store.ts';
 import { Vault } from '../src/sync/vault.ts';
 import { readProps, type Props } from '../src/sync/docmodel.ts';
+import { planList, type ListEntry } from '../src/sync/order.ts';
 import {
   SERVER_CRATE,
   WEB_DIR,
@@ -191,6 +192,7 @@ try {
       return last;
     };
     let disk = await settle('model/values.md');
+    const firstFront = splitFile(disk).front ?? '';
     let ok = canon(comparableProps(readProps(doc))) === canon(fileProps(disk));
     check('M1', 'Properties read in TypeScript equal the file the Rust server wrote', ok, ok ? '' : `ts=${canon(comparableProps(readProps(doc)))} file=${canon(fileProps(disk))}`);
     check('M2', 'Body read in TypeScript equals the body in the file', doc.getText('body').toString() === splitFile(disk).body);
@@ -247,6 +249,82 @@ try {
       .filter(([, n]) => n > 0);
     const updates = arrived.find(([t]) => t === 'update')?.[1] ?? 0;
     check('M7', 'No echo: the server sends no doc update back for a file it wrote itself', updates === 0, JSON.stringify(Object.fromEntries(arrived)));
+
+    // ---- list order: the TypeScript doc model and the Rust projection agree ----
+    const frontOf = (rel: string) => splitFile(readIfExists(fileAt(rel)) ?? '').front ?? '';
+    const listOnDisk = (rel: string, key: string) => {
+      const v = fileProps(readIfExists(fileAt(rel)) ?? '')[key];
+      return Array.isArray(v) ? v.map(String) : [];
+    };
+    check(
+      'M8',
+      'A list keeps the order the file had: tags: [b, a, ä, Z, "#x"] is read and written in that order',
+      firstFront.includes('tags:\n  - b\n  - a\n  - ä\n  - Z\n  - "#x"\n'),
+      JSON.stringify(firstFront),
+    );
+
+    // Old docs held true/false per value; they still read sorted, in both languages.
+    const legacy = doc.getMap('set:legacy');
+    for (const v of ['b', 'c', 'a']) legacy.set(v, true);
+    legacy.set('gone', false);
+    doc.commit();
+    const legacyShown = await waitFor(() => frontOf('model/values.md').includes('legacy:\n  - a\n  - b\n  - c\n'), 5000);
+    disk = await settle('model/values.md');
+    ok = legacyShown !== false && canon(comparableProps(readProps(doc))) === canon(fileProps(disk));
+    check('M9', 'A list stored the old way (value -> true) reads sorted in TypeScript and in the Rust projection', ok, ok ? '' : JSON.stringify(frontOf('model/values.md')));
+
+    // A reorder from TypeScript gives the old entries positions.
+    vault.setProp(doc, 'legacy', ['c', 'a', 'b']);
+    const reordered = await waitFor(() => listOnDisk('model/values.md', 'legacy').join() === 'c,a,b', 5000);
+    disk = await settle('model/values.md');
+    ok = reordered !== false && canon(comparableProps(readProps(doc))) === canon(fileProps(disk));
+    check('M10', 'A reorder written from TypeScript reaches the file in that order, and the doc and file agree', ok, JSON.stringify(listOnDisk('model/values.md', 'legacy')));
+
+    // Two devices insert at the same place at the same time: one order, the same on both sides and on disk.
+    vault.setProp(doc, 'pair', ['a', 'c']);
+    await waitFor(() => listOnDisk('model/values.md', 'pair').join() === 'a,c', 5000);
+    const second = await nodeClient();
+    const doc2 = await second.client.getDoc(VALUES);
+    await waitFor(() => JSON.stringify(readProps(doc2).pair) === '["a","c"]', 5000);
+    // Both edits are made before either client hears of the other's.
+    vault.setProp(doc, 'pair', ['a', 'x', 'c']);
+    second.vault.setProp(doc2, 'pair', ['a', 'b', 'c']);
+    const merged = await waitFor(
+      () => listOnDisk('model/values.md', 'pair').join() === 'a,b,x,c' && JSON.stringify(readProps(doc2).pair) === '["a","b","x","c"]' && JSON.stringify(readProps(doc).pair) === '["a","b","x","c"]',
+      5000,
+    );
+    await second.client.close();
+    disk = await settle('model/values.md');
+    ok = merged !== false && canon(comparableProps(readProps(doc))) === canon(fileProps(disk));
+    check('M11', 'Concurrent inserts at one place from two clients converge to one order (by value), the same in both docs and in the file', ok, JSON.stringify(listOnDisk('model/values.md', 'pair')));
+
+    // A reorder on disk comes back to TypeScript in that order.
+    const reorderedText = disk.replace('pair:\n  - a\n  - b\n  - x\n  - c\n', 'pair:\n  - x\n  - a\n  - b\n  - c\n');
+    if (reorderedText === disk) throw new Error(`M12: the pair list is not in the file as expected: ${JSON.stringify(disk)}`);
+    fs.writeFileSync(fileAt('model/values.md'), reorderedText);
+    const fromDisk = await waitFor(() => JSON.stringify(readProps(doc).pair) === '["x","a","b","c"]', 5000);
+    check('M12', 'A reorder made in the file on disk reaches the TypeScript doc in that order', fromDisk !== false, `doc ${JSON.stringify(readProps(doc).pair)}, file ${JSON.stringify(listOnDisk('model/values.md', 'pair'))}`);
+
+    // The position plan in TypeScript equals the one in the Rust core, on random lists.
+    const core = await import('../src/generated/nisaba-core/nisaba_core.js');
+    core.initSync({ module: fs.readFileSync(path.join(WEB_DIR, 'src/generated/nisaba-core/nisaba_core_bg.wasm')) });
+    let seed = 12345;
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    const pool = ['a', 'b', 'c', 'd', 'e', 'f', 'ä', 'Z'];
+    const posPool = ['', 'V', 'G', 'O', 'VV', '0V', 'z', 'ä', 'V0'];
+    let differ = '';
+    for (let i = 0; i < 2000 && !differ; i++) {
+      const current: ListEntry[] = [];
+      for (const v of pool) if (rand(2)) current.push({ value: v, pos: posPool[rand(posPool.length)] });
+      const want = Array.from({ length: rand(8) }, () => pool[rand(pool.length)]);
+      const ts = planList(current, want);
+      const rs = core.planList(current, want);
+      if (JSON.stringify(ts) !== JSON.stringify(rs)) differ = JSON.stringify({ current, want, ts, rs });
+    }
+    check('M13', 'List position plans from TypeScript and from the Rust core are identical (2,000 random cases)', differ === '', differ.slice(0, 400));
     await client.close();
   }
 
@@ -564,12 +642,12 @@ try {
       const filtered = await waitFor(async () => {
         const p = diskProps(viewFile);
         const ids = await p1.locator('[data-testid=row]').evaluateAll((els) => els.map((e) => e.getAttribute('data-id')).sort());
-        return JSON.stringify(p.filters) === '["type == topic"]' && p.name === 'Pipeline' && JSON.stringify(ids) === JSON.stringify([WHY, OBS].sort());
+        return JSON.stringify(p.filter) === '{"all":["type == topic"]}' && p.nisaba_view === 1 && p.name === 'Pipeline' && JSON.stringify(ids) === JSON.stringify([WHY, OBS].sort());
       }, 10_000);
       check('W2', 'New view from the UI is a file in .nisaba/views/; a filter and a name added in the UI are written to it and applied', created !== false && filtered !== false, `${viewFile}: ${JSON.stringify(diskProps(viewFile))}`);
 
       // Disk to UI: columns and sort written in the file show up in the table.
-      fs.writeFileSync(fileAt(viewFile), readIfExists(fileAt(viewFile))!.replace('type: view\n', 'order: file.name, status, priority, release_date\nsort: priority desc\ntype: view\n'));
+      fs.writeFileSync(fileAt(viewFile), readIfExists(fileAt(viewFile))!.replace('type: view\n', 'columns: [file.name, status, priority, release_date]\nsort: [priority desc]\ntype: view\n'));
       const cols = await waitFor(async () => {
         const keys = await p1.locator('[data-testid=table] .th').evaluateAll((els) => els.map((e) => e.getAttribute('data-key')));
         const first = await p1.locator('[data-testid=row]').first().getAttribute('data-id');
@@ -616,14 +694,21 @@ try {
       const expected = [
         '---',
         `id: ${viewId}`,
+        'columns:',
+        '  - file.name',
+        '  - status',
+        '  - priority',
+        '  - release_date',
         'date_property: release_date',
-        'filters:',
-        '  - type == topic',
+        'filter:',
+        '  all:',
+        '    - type == topic',
         'group_by: status',
         'layout: calendar',
         'name: Pipeline',
-        'order: file.name, status, priority, release_date',
-        'sort: priority desc',
+        'nisaba_view: 1',
+        'sort:',
+        '  - priority desc',
         'type: view',
         '---',
         '',
@@ -637,6 +722,32 @@ try {
         10_000,
       );
       check('W7', 'Saved view round trip: the file the UI produced is in the normalised layout, and edits to it on disk reach the UI', onDisk === expected && back !== false, onDisk === expected ? ms(back) : JSON.stringify(onDisk));
+
+      // A view file in the provisional format is read, and the first change from the UI writes it in format 1.
+      const oldFile = '.nisaba/views/Old style.md';
+      fs.writeFileSync(fileAt(oldFile), '---\ntype: view\nname: Old style\nlayout: table\nfilters: [type == topic, status != done]\norder: file.name, priority\nsort: priority desc, file.name\n---\n');
+      await waitFor(() => idInFile(oldFile), 10_000);
+      const oldId = idInFile(oldFile) ?? '';
+      await waitFor(async () => (await p1.locator(`[data-testid=view-item][data-id="${oldId}"]`).count()) === 1, 10_000);
+      await p1.click(`[data-testid=view-item][data-id="${oldId}"]`);
+      const oldShown = await waitFor(async () => {
+        const keys = await p1.locator('[data-testid=table] .th').evaluateAll((els) => els.map((e) => e.getAttribute('data-key')));
+        return keys.join(',') === 'file.name,priority' && (await p1.locator('[data-testid=filter]').count()) === 2;
+      }, 10_000);
+      await p1.click('[data-testid=layout-kanban]');
+      const converted = await waitFor(() => {
+        const p = diskProps(oldFile);
+        return (
+          p.nisaba_view === 1 &&
+          p.layout === 'kanban' &&
+          p.filters === undefined &&
+          p.order === undefined &&
+          JSON.stringify(p.filter) === '{"all":["type == topic","status != done"]}' &&
+          JSON.stringify(p.columns) === '["file.name","priority"]' &&
+          JSON.stringify(p.sort) === '["priority desc","file.name asc"]'
+        );
+      }, 10_000);
+      check('W9', 'A view file in the provisional format shows its filters and columns, and the first edit rewrites it in format 1', oldShown !== false && converted !== false, JSON.stringify(diskProps(oldFile)));
 
       // Offline after a reload: the stored index opens without a rebuild and search works.
       await ctx1.setOffline(true);
@@ -704,7 +815,7 @@ try {
         const n = String(i).padStart(4, '0');
         fs.writeFileSync(fileAt(`bulk/item ${n}.md`), `---\ntype: bulk\nn: ${i}\nstatus: ${statuses[i % 4]}\ndue: ${THIS_MONTH}-${pad2((i % 28) + 1)}\n---\n# Item ${n}\n\nBulk note number ${i}.\n`);
       }
-      fs.writeFileSync(fileAt('.nisaba/views/Bulk.md'), '---\ntype: view\nname: Bulk\nlayout: table\nfilters: [type == bulk]\norder: file.name, n, status, due\nsort: n asc\n---\n');
+      fs.writeFileSync(fileAt('.nisaba/views/Bulk.md'), '---\nnisaba_view: 1\ntype: view\nname: Bulk\nlayout: table\nfilter: type == bulk\ncolumns: [file.name, n, status, due]\nsort: [n asc]\n---\n');
       const imported = await waitFor(() => idInFile(`bulk/item ${String(N - 1).padStart(4, '0')}.md`) && idInFile('.nisaba/views/Bulk.md'), 120_000, 250);
       const bulkView = idInFile('.nisaba/views/Bulk.md')!;
       // A fresh browser profile: the first sync and the first index build.

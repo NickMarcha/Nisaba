@@ -7,11 +7,14 @@
   import { readProps, type PropValue } from '../sync/docmodel.ts';
   import type { Vault } from '../sync/vault.ts';
   import type { LiveIndex, ViewEntry } from '../index/live.svelte.ts';
-  import type { Filter, FilterOp, Layout, PropertyType, Row, View } from '../index/types.ts';
+  import type { Filter, FilterNode, FilterOp, Layout, PropertyType, Row, View } from '../index/types.ts';
   import TableView from './TableView.svelte';
   import KanbanView from './KanbanView.svelte';
   import CalendarView from './CalendarView.svelte';
-  import { FILTER_OPS, PSEUDO, VIEWS_DIR, columnLabel, defFor, emptyView, filterText, guessType, takesValue, viewProps } from './viewfile.ts';
+  import { FILTER_OPS, PSEUDO, VIEWS_DIR, columnLabel, defFor, emptyView, guessType, makeGroup, nodeText, takesValue, topGroup } from './viewfile.ts';
+
+  /** Settings a view file can hold, for converting a file in the provisional format. */
+  const VIEW_KEYS = ['name', 'layout', 'filter', 'columns', 'sort', 'group_by', 'date_property'];
 
   let {
     live,
@@ -104,7 +107,7 @@
   }
 
   const columns = $derived.by(() => {
-    const order = view.order.length ? view.order : keys.filter((k) => k !== 'type').slice(0, 6);
+    const order = view.columns.length ? view.columns : keys.filter((k) => k !== 'type').slice(0, 6);
     return ['file.name', ...order.filter((k) => k !== 'file.name')];
   });
 
@@ -124,17 +127,21 @@
     pending = { at: Date.now(), patch: { ...(pending?.patch ?? {}), ...patch } };
     try {
       const doc = await vault.open(entry.id);
-      const want = viewProps(next);
+      // The core writes the frontmatter, so nested values are in the same style the file is read back in.
+      const { props: want, remove: oldKeys } = await live.call('viewProps', { view: $state.snapshot(next) as View });
       const have = readProps(doc);
       const set: Record<string, PropValue> = {};
       const remove: string[] = [];
-      // Only the fields this change is about: the rest of `view` may be older than the file.
-      for (const k of Object.keys(patch)) {
+      // A file in the provisional format is written whole in the current one.
+      // Otherwise only the fields this change is about: the rest of `view` may be older than the file.
+      const converting = entry.view.version === 0;
+      const keys = converting ? [...new Set([...Object.keys(want), ...VIEW_KEYS, ...oldKeys])] : Object.keys(patch);
+      for (const k of keys) {
         if (want[k] === undefined) {
           if (have[k] !== undefined) remove.push(k);
         } else if (JSON.stringify(want[k]) !== JSON.stringify(have[k])) set[k] = want[k];
       }
-      if (Object.keys(set).length || remove.length) vault.updateProps(doc, set, remove, 'edit view');
+      if (Object.keys(set).length || remove.length) vault.updateProps(doc, set, remove, converting ? 'edit view (new format)' : 'edit view');
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
@@ -143,7 +150,8 @@
   async function saveAs() {
     try {
       const name = view.name && view.name !== 'All notes' ? view.name : 'New view';
-      const made = vault.create(`${VIEWS_DIR}${name}.md`, '', viewProps({ ...view, name }));
+      const { props } = await live.call('viewProps', { view: { ...($state.snapshot(view) as View), name } });
+      const made = vault.create(`${VIEWS_DIR}${name}.md`, '', props);
       draft = emptyView('All notes');
       onSelectView(made.id);
     } catch (e) {
@@ -168,6 +176,15 @@
     }
   }
 
+  // The toolbar edits the top group of the filter: whether all or any of its
+  // items must match, and its items. Nested groups written in the file show
+  // as one item each and can be removed.
+  const top = $derived(topGroup(view.filter));
+
+  function setFilterItems(items: FilterNode[], kind = top.kind) {
+    void update({ filter: makeGroup(kind, items) });
+  }
+
   function addFilter(e: SubmitEvent) {
     e.preventDefault();
     const f: Filter = { property: newFilter.property.trim(), op: newFilter.op, value: takesValue(newFilter.op) ? newFilter.value.trim() : null };
@@ -176,13 +193,13 @@
       error = 'The filter needs a value.';
       return;
     }
-    void update({ filters: [...view.filters, f] });
+    setFilterItems([...top.items, { cond: f }]);
     newFilter = { ...newFilter, value: '' };
   }
 
   function toggleColumn(key: string) {
     const cols = columns.filter((c) => c !== 'file.name');
-    void update({ order: cols.includes(key) ? cols.filter((c) => c !== key) : [...cols, key] });
+    void update({ columns: cols.includes(key) ? cols.filter((c) => c !== key) : [...cols, key] });
   }
 
   function sortBy(key: string) {
@@ -257,11 +274,24 @@
   </div>
 
   <div class="filters" data-testid="filters">
-    {#each view.filters as f, i (i + filterText(f))}
+    {#if top.items.length > 1}
+      <select
+        class="match"
+        value={top.kind}
+        aria-label="Match"
+        data-testid="filter-match"
+        disabled={!editable && !!entry}
+        onchange={(e) => setFilterItems(top.items, e.currentTarget.value as 'all' | 'any')}
+      >
+        <option value="all">Match all</option>
+        <option value="any">Match any</option>
+      </select>
+    {/if}
+    {#each top.items as f, i (i + nodeText(f))}
       <span class="filter" data-testid="filter">
-        <code>{filterText(f)}</code>
+        <code>{nodeText(f)}</code>
         {#if editable || !entry}
-          <button class="x" aria-label="Remove filter" onclick={() => update({ filters: view.filters.filter((_, j) => j !== i) })}>×</button>
+          <button class="x" aria-label="Remove filter" onclick={() => setFilterItems(top.items.filter((_, j) => j !== i))}>×</button>
         {/if}
       </span>
     {/each}

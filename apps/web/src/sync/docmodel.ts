@@ -2,22 +2,31 @@
 //
 // - `body`: text, everything after the frontmatter
 // - `props`: map of scalar properties
-// - `set:<key>`: one map per list property, value -> true/false, so that
-//   concurrent adds of different values both survive
+// - `set:<key>`: one map per list property, one entry per value, so that
+//   concurrent adds of different values both survive. An entry is a mergeable
+//   map `{on, pos}`; the list is the entries that are on, by position, then by
+//   value (see order.ts). Docs from before lists kept their order hold
+//   `true`/`false`; `true` counts as on with position "", so such a list reads
+//   sorted, and an entry becomes a map only when an edit gives it a position.
 //
 // readProps must give the same result as `read_props` in Rust, since the server
-// projects the file from the same doc. tests/model.ts checks that through a
-// server in vault mode.
+// projects the file from the same doc. tests/run.ts checks that through a
+// server in vault mode (section M).
 //
 // Numbers: loro-crdt stores a JavaScript number without a fraction as an
 // integer (I64) and any other as a float, so the browser cannot write `3.0`;
 // it is written as `3`. Reading gives a number either way.
-import type { LoroDoc, LoroMap } from 'loro-crdt';
+import { LoroMap, isContainer, type LoroDoc } from 'loro-crdt';
+import { byCodePoint, planList, sortEntries, type ListEntry } from './order.ts';
+
+export { byCodePoint };
 
 export const BODY = 'body';
 export const PROPS = 'props';
 export const SET_PREFIX = 'set:';
 export const YAML_KEY = '$yaml';
+export const ON = 'on';
+export const POS = 'pos';
 
 /** A property value, as the file holds it. `{$yaml}` is YAML outside the data model, kept as text. */
 export type PropValue = string | number | boolean | null | PropValue[] | { $yaml: string };
@@ -39,18 +48,20 @@ function toProp(v: unknown): PropValue {
   return null;
 }
 
-/** Compare strings by code point, which is the byte order Rust sorts UTF-8 strings in. */
-export function byCodePoint(a: string, b: string): number {
-  const x = [...a];
-  const y = [...b];
-  for (let i = 0; i < Math.min(x.length, y.length); i++) {
-    const d = x[i].codePointAt(0)! - y[i].codePointAt(0)!;
-    if (d !== 0) return d;
+/** The values of a `set:` map (as plain JSON) that are on, in list order. */
+function listEntries(set: Record<string, unknown>): ListEntry[] {
+  const on: ListEntry[] = [];
+  for (const [value, x] of Object.entries(set)) {
+    if (x === true) on.push({ value, pos: '' });
+    else if (x && typeof x === 'object' && !Array.isArray(x) && (x as Record<string, unknown>)[ON] === true) {
+      const pos = (x as Record<string, unknown>)[POS];
+      on.push({ value, pos: typeof pos === 'string' ? pos : '' });
+    }
   }
-  return x.length - y.length;
+  return sortEntries(on);
 }
 
-/** Properties as the file shows them: scalars from `props`, lists from the `set:` maps (values switched on, sorted). */
+/** Properties as the file shows them: scalars from `props`, lists from the `set:` maps (values switched on, in order). */
 export function readProps(doc: LoroDoc): Props {
   const root = doc.toJSON() as Record<string, unknown>;
   const props: Props = {};
@@ -60,12 +71,9 @@ export function readProps(doc: LoroDoc): Props {
   }
   for (const [k, v] of Object.entries(root)) {
     if (!k.startsWith(SET_PREFIX) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
-    const on = Object.entries(v as Record<string, unknown>)
-      .filter(([, x]) => x === true)
-      .map(([x]) => x)
-      .sort(byCodePoint);
+    const on = listEntries(v as Record<string, unknown>);
     if (on.length === 0) continue;
-    props[k.slice(SET_PREFIX.length)] = on;
+    props[k.slice(SET_PREFIX.length)] = on.map((e) => e.value);
   }
   return props;
 }
@@ -88,9 +96,62 @@ export function setKey(v: PropValue): string {
 
 const same = (a: PropValue | undefined, b: PropValue | undefined) => JSON.stringify(a) === JSON.stringify(b);
 
+const setMap = (doc: LoroDoc, key: string): LoroMap => doc.getMap(SET_PREFIX + key);
+
+function currentEntries(set: LoroMap): ListEntry[] {
+  return listEntries(set.toJSON() as Record<string, unknown>);
+}
+
+/** The values of list property `key`, in order. Reads without creating the `set:` map. */
+export function list(doc: LoroDoc, key: string): string[] {
+  const v = readProps(doc)[key];
+  return Array.isArray(v) ? v.map(setKey) : [];
+}
+
+function entryMap(v: unknown): LoroMap | null {
+  return isContainer(v) && v.kind() === 'Map' ? (v as LoroMap) : null;
+}
+
+function switchOff(set: LoroMap, value: string) {
+  const v = set.get(value);
+  const m = entryMap(v);
+  if (m) {
+    if (m.get(ON) !== false) m.set(ON, false);
+  } else if (v !== false) set.set(value, false);
+}
+
+/** Switch a value on at a position. An old true/false entry becomes a mergeable map. */
+function place(set: LoroMap, value: string, pos: string) {
+  const v = set.get(value);
+  let m = entryMap(v);
+  if (!m) {
+    if (v !== undefined) set.delete(value);
+    try {
+      m = set.ensureMergeableMap(value);
+    } catch {
+      m = set.setContainer(value, new LoroMap());
+    }
+  }
+  if (m.get(ON) !== true) m.set(ON, true);
+  if (m.get(POS) !== pos) m.set(POS, pos);
+}
+
+/** Make list property `key` hold `values` in that order, as minimal edits (`set_list` in Rust). Does not commit. */
+export function setList(doc: LoroDoc, key: string, values: string[]): void {
+  const set = setMap(doc, key);
+  const plan = planList(currentEntries(set), values);
+  for (const v of plan.remove) switchOff(set, v);
+  for (const e of plan.place) place(set, e.value, e.pos);
+}
+
+function clearList(doc: LoroDoc, key: string) {
+  const set = setMap(doc, key);
+  for (const e of currentEntries(set)) switchOff(set, e.value);
+}
+
 /**
  * Set one property as minimal edits, the way `apply_parsed` does for one key.
- * Does not commit. A list of scalars goes to `set:<key>`; anything else to `props`.
+ * Does not commit. A list of scalars goes to `set:<key>`, in its order; anything else to `props`.
  *
  * Setting a scalar on a key that holds a list also switches the list's
  * values off, as `apply_parsed` does: `read_props` lets lists win, so the
@@ -101,14 +162,11 @@ export function setProp(doc: LoroDoc, key: string, value: PropValue): void {
   const scalars = doc.getMap(PROPS);
   const had = current[key];
   if (Array.isArray(value) && value.every(isScalar)) {
-    const set = doc.getMap(SET_PREFIX + key);
-    const want = value.map(setKey);
-    for (const x of want) if (set.get(x) !== true) set.set(x, true);
-    if (Array.isArray(had)) for (const x of had.map(setKey)) if (!want.includes(x)) set.set(x, false);
+    setList(doc, key, value.map(setKey));
     if (scalars.get(key) !== undefined) scalars.delete(key);
     return;
   }
-  if (Array.isArray(had)) switchOff(doc, key, had);
+  if (Array.isArray(had)) clearList(doc, key);
   if (!same(had, value) || scalars.get(key) === undefined) scalars.set(key, value as never);
 }
 
@@ -117,13 +175,7 @@ export function deleteProp(doc: LoroDoc, key: string): void {
   const current = readProps(doc);
   const scalars = doc.getMap(PROPS);
   if (scalars.get(key) !== undefined) scalars.delete(key);
-  const v = current[key];
-  if (Array.isArray(v)) switchOff(doc, key, v);
-}
-
-function switchOff(doc: LoroDoc, key: string, items: PropValue[]) {
-  const set: LoroMap = doc.getMap(SET_PREFIX + key);
-  for (const x of items.map(setKey)) if (set.get(x) === true) set.set(x, false);
+  if (Array.isArray(current[key])) clearList(doc, key);
 }
 
 /** Fill a new doc: its id and a starting body. Commits. */

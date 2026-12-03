@@ -40,14 +40,14 @@ async fn two_clients_converge_on_concurrent_body_and_property_edits() {
     a.edit("n1", |d| {
         d.get_text("body").insert(0, "A: ").unwrap();
         d.get_map("props").insert("status", "review").unwrap();
-        d.get_map("set:tags").insert("rust", true).unwrap();
+        nisaba_server::docmodel::set_list(d, "tags", &["ai".into(), "rust".into()]);
     })
     .await;
     b.edit("n1", |d| {
         let t = d.get_text("body");
         t.insert(t.len_unicode(), "B was here\n").unwrap();
         d.get_map("props").insert("owner", "[[Theo]]").unwrap();
-        d.get_map("set:tags").insert("sync", true).unwrap();
+        nisaba_server::docmodel::set_list(d, "tags", &["ai".into(), "sync".into()]);
     })
     .await;
 
