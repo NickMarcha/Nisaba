@@ -1158,7 +1158,14 @@ async fn partial_read_then_full_write(
     write(v, "note.md", &partial(&full));
     eventually("the bridge read the half-written file", || seen() > seen0).await;
     if settle.is_zero() {
-        // Imported; let the bridge write it back, as it would.
+        // Imported; let the bridge write it back, as it would, and wait for
+        // that write to land so it cannot overwrite the agent's full write
+        // below (that race is the documented limit when nothing waits).
+        server.flush_vault().await;
+        eventually("the bridge wrote the imported read back", || {
+            read(v, "note.md").is_some_and(|s| s.starts_with("---\nid: p1\n"))
+        })
+        .await;
         server.flush_vault().await;
     } else {
         // Put off. No flush here: a flush waits until the file settles.
