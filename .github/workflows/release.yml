@@ -82,7 +82,8 @@ jobs:
       - name: wasm-bindgen version from crates/nisaba-core/Cargo.lock
         id: wasm-bindgen
         shell: bash
-        run: echo "version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' crates/nisaba-core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+        # tr: the Windows runner checks files out with CRLF line endings.
+        run: echo "version=$(tr -d '\r' < crates/nisaba-core/Cargo.lock | sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}')" >> "$GITHUB_OUTPUT"
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}

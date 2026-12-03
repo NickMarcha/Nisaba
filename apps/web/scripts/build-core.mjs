@@ -15,7 +15,7 @@ const crate = path.resolve(web, '../../crates/nisaba-core');
 const out = path.join(web, 'src/generated/nisaba-core');
 
 const lock = fs.readFileSync(path.join(crate, 'Cargo.lock'), 'utf8');
-const want = lock.match(/name = "wasm-bindgen"\nversion = "([^"]+)"/)?.[1];
+const want = lock.match(/name = "wasm-bindgen"\r?\nversion = "([^"]+)"/)?.[1];
 if (!want) throw new Error('wasm-bindgen is not in crates/nisaba-core/Cargo.lock');
 
 const fail = (msg) => {
