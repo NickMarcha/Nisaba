@@ -6,7 +6,7 @@ This file orients AI agents working on Nisaba. Read it at the start of a session
 
 **Nisaba** is a local-first, Markdown-native knowledge base. It combines Obsidian-style file ownership with Notion-style collaboration and relational views. Self-hostable, no vendor lock-in.
 
-**Current state:** Rebuild in progress (December 2026). Phases 1 to 4 are done: `crates/nisaba-core` (shared Rust core, native and WebAssembly), `crates/nisaba-server` (Loro sync server, vault mode, upstream sync), `apps/web` (web client) and `apps/desktop` (Tauri window running the server locally), with merge notices, "changes since you were last here" and a history view. The March 2026 prototype has been removed. `spikes/` holds the tests behind the design. See [docs/roadmap.md](docs/roadmap.md).
+**Current state:** Rebuild in progress (December 2026). Phases 1 to 4 are done: `crates/nisaba-core` (shared Rust core, native and WebAssembly), `crates/nisaba-server` (Loro sync server, vault mode, upstream sync), `apps/web` (web client) and `apps/desktop` (Tauri window running the server locally), with merge notices, "changes since you were last here" and a history view. Phase 5 has started: the server has an MCP endpoint at `/mcp` with scoped agent tokens. The March 2026 prototype has been removed. `spikes/` holds the tests behind the design. See [docs/roadmap.md](docs/roadmap.md).
 
 ## Key Constraints
 

@@ -17,7 +17,7 @@
 //   I  offline index: search, backlinks, updates from the browser and from disk
 //   W  schemas and views: properties form, table, kanban, calendar, saved view files, offline, dark native controls
 //   T  one writing tab per browser
-//   S  settings: vault status, held-back mass deletes restored and confirmed from the UI
+//   S  settings: vault status, held-back mass deletes restored and confirmed from the UI, agent tokens for /mcp
 //   P  2,000-row table: first sync, index build, render time
 //   H  history: sessions by author, restore a property and lines, named versions
 //   R  changes since you were last here: marker, Changes tab, after a reload
@@ -979,6 +979,39 @@ try {
       const gone = await waitFor(() => !seen.files().some((f) => f.id === heldId), 10_000);
       await watcher.close();
       check('S4', 'Confirming deletes the notes everywhere and leaves the folder empty', again !== false && cleared2 !== false && gone !== false && readIfExists(fileAt('held/h00.md')) === null);
+
+      // Agent access: a token made in Settings works on /mcp, inside its folder, until it is revoked.
+      await p1.click('[data-testid=open-settings]');
+      await p1.waitForSelector('[data-testid=settings-agents]', { timeout: 10_000 });
+      await p1.fill('[data-testid=agent-name]', 'E2E agent');
+      await p1.selectOption('[data-testid=agent-access]', 'write');
+      await p1.fill('[data-testid=agent-folder]', 'agents');
+      await p1.click('[data-testid=create-token]');
+      const tokenText = () => p1.locator('[data-testid=new-token-value]').textContent().then((t) => (t ?? '').trim());
+      const shownToken = await waitFor(async () => (await tokenText()).length === 64, 10_000);
+      const agentToken = await tokenText();
+      const command = (await p1.locator('[data-testid=new-token-command]').textContent()) ?? '';
+      const mcp = (token: string, method: string, params: unknown = {}) =>
+        fetch(`${server.http}/mcp`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+        });
+      const call = async (name: string, args: unknown) => ((await (await mcp(agentToken, 'tools/call', { name, arguments: args })).json()) as { result?: { isError?: boolean } }).result;
+      const inside = await call('create_note', { path: 'agents/From agent.md', content: '# Written by an agent\n' });
+      const outside = await call('create_note', { path: 'elsewhere.md', content: 'no\n' });
+      const onDisk = await waitFor(() => !!readIfExists(fileAt('agents/From agent.md'))?.includes('# Written by an agent'), 10_000);
+      check(
+        'S5',
+        'Settings create an agent token, shown once with the MCP URL and a Claude Code command; it writes in its folder only',
+        shownToken !== false && command.includes(`${server.http}/mcp`) && command.includes(agentToken) && inside?.isError === false && outside?.isError === true && onDisk !== false,
+        `token ${ms(shownToken)}, file ${ms(onDisk)}`,
+      );
+
+      await p1.click('[data-testid=agent-token]:has-text("E2E agent") [data-testid=revoke-token]');
+      const revoked = await waitFor(async () => (await p1.locator('[data-testid=agent-token]:has-text("E2E agent")').count()) === 0, 10_000);
+      const refused = (await mcp(agentToken, 'ping')).status;
+      check('S6', 'Revoking the token in Settings stops it at once', revoked !== false && refused === 401, `status after revoke ${refused}`);
       await openNote(p1, NOTE);
     }
 

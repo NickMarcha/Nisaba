@@ -268,7 +268,7 @@ One binary in two modes:
 It also:
 
 - keeps a Markdown copy of each workspace current: a mounted folder for self-hosters, and a git mirror or download for hosted users. This is always on, so web-only users still own plain files.
-- exposes an MCP endpoint with scoped tokens.
+- exposes an MCP endpoint at `/mcp` with scoped tokens (see [Agents](#agents)).
 
 ### Web client
 
@@ -355,7 +355,7 @@ Not before the data model has stopped changing, because a plugin API freezes wha
 
 ### Agents
 
-- **First, an MCP server.** It exposes reading files, querying the index and updating records, with scoped tokens such as read-only or write access to one folder.
+- **First, an MCP server.** Built: `/mcp` on the server, with tools to list, read, search and query notes, follow backlinks, and create, update, edit, move and delete notes or set their properties. Each agent has its own token, read-only or read-write, optionally limited to one folder; the owner makes and revokes them in Settings. The server keeps a replica of every doc for it, as a client of the workspace like the vault bridge, with an in-memory copy of the index the web client uses. Its writes are ordinary Loro edits sent through the workspace, so they merge with everyone else's, and each token's changes show in history under the token's name. Details in [the server README](../crates/nisaba-server/README.md#agents-mcp).
 - **On the desktop and on self-hosted setups,** the app can host the user's own agent CLIs (Claude Code, Codex) on the vault through a terminal pane or Zed's Agent Client Protocol. Their file edits go through the file bridge and show in history under the agent's name. The protocol is still changing, so this comes late and sits behind an interface.
 - **In the hosted version,** no agents run on the server. Users connect their own agents through the remote MCP endpoint.
 

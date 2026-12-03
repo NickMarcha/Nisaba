@@ -1,6 +1,7 @@
 //! HTTP: `/healthz`, and behind the token the `/sync` WebSocket,
-//! `/api/vault/status`, `/api/vault/deletes` and `/api/upstream/status`; the
-//! web client's static files.
+//! `/api/vault/status`, `/api/vault/deletes`, `/api/upstream/status` and
+//! `/api/agent-tokens`; `/mcp` for agents, which checks tokens itself
+//! (see [`crate::mcp`]); the web client's static files.
 //!
 //! [`Access`] adds the checks for a server that only programs on this
 //! machine should reach: the `Host` header (DNS rebinding) and the `Origin`
@@ -16,7 +17,7 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -55,6 +56,7 @@ pub struct AppState {
     pub registry: Registry,
     pub vault: Option<Arc<crate::vault::Handle>>,
     pub upstream: Option<Arc<crate::upstream::Handle>>,
+    pub agents: Arc<crate::mcp::Service>,
     pub access: Access,
     pub max_message_bytes: usize,
     next_conn: AtomicU64,
@@ -67,6 +69,7 @@ pub fn router(
     web_dir: Option<&std::path::Path>,
     vault: Option<Arc<crate::vault::Handle>>,
     upstream: Option<Arc<crate::upstream::Handle>>,
+    agents: Arc<crate::mcp::Service>,
 ) -> Router {
     let loopback_only = access.loopback_only;
     let cors = access.allowed_origins.as_ref().map(|origins| {
@@ -76,7 +79,7 @@ pub fn router(
             .collect();
         CorsLayer::new()
             .allow_origin(AllowOrigin::list(list))
-            .allow_methods([Method::GET, Method::POST])
+            .allow_methods([Method::GET, Method::POST, Method::DELETE])
             .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
             .max_age(Duration::from_secs(600))
     });
@@ -84,6 +87,7 @@ pub fn router(
         registry,
         vault,
         upstream,
+        agents,
         access,
         max_message_bytes,
         next_conn: AtomicU64::new(1),
@@ -92,16 +96,28 @@ pub fn router(
         .route("/sync", get(sync_ws))
         .route("/api/vault/status", get(vault_status))
         .route("/api/vault/deletes", post(vault_deletes))
-        .route("/api/upstream/status", get(upstream_status));
+        .route("/api/upstream/status", get(upstream_status))
+        .route(
+            "/api/agent-tokens",
+            get(crate::mcp::list_tokens).post(crate::mcp::create_token),
+        )
+        .route("/api/agent-tokens/{id}", delete(crate::mcp::revoke_token));
     // A local server wants the token everywhere; elsewhere /healthz stays
     // open for Docker's health check.
     let health = Router::new().route("/healthz", get(|| async { "ok" }));
     if loopback_only {
         sync = sync.merge(health.clone());
     }
-    let mut sync = sync
+    let sync = sync
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token))
         .route_layer(middleware::from_fn_with_state(state.clone(), check_origin));
+    // Agent tokens work here and nowhere else, so /mcp checks tokens itself.
+    // It keeps the Origin check (MCP clients send none) and, under
+    // loopback_only, the Host check below.
+    let mcp = Router::new()
+        .route("/mcp", post(crate::mcp::mcp_post).get(crate::mcp::mcp_get))
+        .route_layer(middleware::from_fn_with_state(state.clone(), check_origin));
+    let mut sync = sync.merge(mcp);
     // Outside the token check, so a preflight (which carries no token) is answered.
     if let Some(cors) = cors {
         sync = sync.layer(cors);

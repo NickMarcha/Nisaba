@@ -16,7 +16,7 @@ export const PEERS = 'peers';
 export interface PeerInfo {
   /** The name the person set, as shown next to their cursor. */
   name: string;
-  /** `web` or `desktop`; servers and agents add their own later. */
+  /** `web`, `desktop`, or `agent` for an MCP token (then `device` is "MCP" and `name` the token's name). */
   client: string;
   /** Browser and system, such as "Firefox on Windows". */
   device?: string;

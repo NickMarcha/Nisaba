@@ -1,11 +1,13 @@
 <script lang="ts">
-  // Vault, files on disk, sync with a remote server, and app updates.
-  // In the desktop app every section shows. In a browser only what the
-  // server reports: the vault folder in vault mode, the link with an upstream.
+  // Vault, files on disk, sync with a remote server, agent access, and app
+  // updates. In the desktop app every section shows. In a browser only what
+  // the server reports: the vault folder in vault mode, the link with an
+  // upstream, and agent tokens when this page has the server's main token.
   import { desktop, restartServer, type DesktopState, type UpdateInfo } from '../desktop.ts';
-  import type { ServerStatus } from '../serverStatus.svelte.ts';
+  import type { NewAgentToken, ServerStatus } from '../serverStatus.svelte.ts';
+  import type { ServerSettings } from '../settings.ts';
 
-  let { status, app }: { status: ServerStatus; app: DesktopState | null } = $props();
+  let { status, app, server }: { status: ServerStatus; app: DesktopState | null; server: ServerSettings } = $props();
 
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -17,7 +19,15 @@
   // svelte-ignore state_referenced_locally
   let recent = $state((app?.recent ?? []).filter((r) => r.path !== app?.vault));
 
+  let agentName = $state('');
+  let agentAccess = $state<'read' | 'write'>('read');
+  let agentFolder = $state('');
+  let created = $state<NewAgentToken | null>(null);
+  let copied = $state<string | null>(null);
+
   const SHOWN = 20;
+  const mcpUrl = $derived(`${server.http}/mcp`);
+  const claudeCommand = $derived(created ? `claude mcp add --transport http nisaba ${mcpUrl} --header "Authorization: Bearer ${created.token}"` : '');
   const paused = $derived(status.vault?.paused_deletes ?? null);
   const errors = $derived(Object.entries(status.vault?.errors ?? {}));
 
@@ -73,6 +83,36 @@
       message = 'Downloading the update. Nisaba restarts when it is installed.';
       await desktop.installUpdate();
     });
+
+  const createToken = () =>
+    run(async () => {
+      const name = agentName.trim();
+      if (!name) throw new Error('Give the token a name, such as the agent that will use it.');
+      created = await status.createAgentToken({ name, access: agentAccess, folder: agentFolder.trim() });
+      copied = null;
+      agentName = '';
+      agentFolder = '';
+    });
+
+  const revokeToken = (id: string, name: string) =>
+    run(async () => {
+      await status.revokeAgentToken(id);
+      if (created?.id === id) created = null;
+      message = `Revoked ${name}. Agents using it can no longer reach the notes.`;
+    });
+
+  async function copy(what: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = what;
+    } catch {
+      error = 'The clipboard is not available here. Select the text and copy it.';
+    }
+  }
+
+  function day(ms: number | null): string {
+    return ms === null ? 'never' : new Date(ms).toLocaleString();
+  }
 
   function when(iso: string | null): string {
     return iso ? new Date(iso).toLocaleString() : '';
@@ -182,6 +222,80 @@
           {app.portable ? 'The token is stored in the data folder next to Nisaba.exe.' : 'The token is stored in this app’s data folder, which only your user account can read.'}
         </p>
       {/if}
+    </section>
+  {/if}
+
+  {#if status.agentTokens}
+    <section data-testid="settings-agents">
+      <h2>Agent access</h2>
+      <p>
+        Agents such as Claude Code can search, read and change notes through the MCP endpoint at
+        <code>{mcpUrl}</code>. Give each agent its own token. Changes an agent makes show in the history under the token's name.
+      </p>
+      {#if app}
+        <p class="warn">
+          The server in this app gets a new port each time Nisaba starts, so an agent set up with this address stops working after a
+          restart. To keep an agent connected, create its token on the server you sync with and use that server's address.
+        </p>
+      {/if}
+      {#if status.agentTokens.length}
+        <ul class="list" data-testid="agent-tokens">
+          {#each status.agentTokens as t (t.id)}
+            <li data-testid="agent-token" data-id={t.id}>
+              <span class="name">{t.name}</span>
+              <span class="sub">
+                {t.access === 'write' ? 'Read and write' : 'Read only'}, {t.folder ? `only ${t.folder}` : 'whole vault'}.
+                Created {day(t.created_at)}, last used {day(t.last_used_at)}.
+              </span>
+              <button class="danger" onclick={() => revokeToken(t.id, t.name)} disabled={busy} data-testid="revoke-token">Revoke</button>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <p class="sub">No agent tokens yet.</p>
+      {/if}
+
+      {#if created}
+        <div class="created" data-testid="new-token">
+          <p>Copy the token for {created.name} now. It is not shown again.</p>
+          <div class="copyable">
+            <code data-testid="new-token-value">{created.token}</code>
+            <button type="button" onclick={() => copy('token', created!.token)}>{copied === 'token' ? 'Copied' : 'Copy'}</button>
+          </div>
+          <p>To add it to Claude Code, run:</p>
+          <div class="copyable">
+            <code data-testid="new-token-command">{claudeCommand}</code>
+            <button type="button" onclick={() => copy('command', claudeCommand)}>{copied === 'command' ? 'Copied' : 'Copy'}</button>
+          </div>
+          <p class="sub">Other MCP clients need the URL {mcpUrl} (Streamable HTTP) and the header Authorization: Bearer followed by the token.</p>
+          <div class="row">
+            <button type="button" onclick={() => (created = null)}>Done</button>
+          </div>
+        </div>
+      {/if}
+
+      <h3>New token</h3>
+      <form onsubmit={(e) => { e.preventDefault(); createToken(); }} data-testid="agent-token-form">
+        <label>
+          <span>Name</span>
+          <input type="text" bind:value={agentName} placeholder="Claude Code on my laptop" autocomplete="off" data-testid="agent-name" />
+        </label>
+        <label>
+          <span>Access</span>
+          <select bind:value={agentAccess} data-testid="agent-access">
+            <option value="read">Read only</option>
+            <option value="write">Read and write</option>
+          </select>
+        </label>
+        <label>
+          <span>Folder (optional)</span>
+          <input type="text" bind:value={agentFolder} placeholder="Whole vault" autocomplete="off" spellcheck="false" data-testid="agent-folder" />
+        </label>
+        <p class="sub">With a folder such as projects/, the agent sees and changes only the notes in it.</p>
+        <div class="row">
+          <button type="submit" disabled={busy} data-testid="create-token">Create token</button>
+        </div>
+      </form>
     </section>
   {/if}
 
@@ -334,7 +448,8 @@
     color: #a1a1aa;
   }
 
-  input {
+  input,
+  select {
     padding: 6px 8px;
     font: inherit;
     font-size: 13px;
@@ -344,9 +459,45 @@
     border-radius: 4px;
   }
 
-  input:focus {
+  select {
+    align-self: flex-start;
+  }
+
+  input:focus,
+  select:focus {
     outline: none;
     border-color: #52525b;
+  }
+
+  code {
+    font-family: ui-monospace, monospace;
+    font-size: 12px;
+    color: #d4d4d8;
+    word-break: break-all;
+  }
+
+  .created {
+    margin: 12px 0;
+    padding: 10px 12px;
+    background: #161616;
+    border: 1px solid #2a2a2a;
+    border-radius: 6px;
+  }
+
+  .copyable {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 0 0 8px;
+  }
+
+  .copyable code {
+    flex: 1;
+    padding: 6px 8px;
+    background: #1f1f1f;
+    border: 1px solid #333;
+    border-radius: 4px;
+    user-select: all;
   }
 
   button {

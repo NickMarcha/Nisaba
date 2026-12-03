@@ -35,6 +35,16 @@ openssl rand -hex 32
 
 Without `NISABA_TOKEN` the server logs a warning and accepts everyone. Only do that on a machine nobody else can reach.
 
+## Agents (MCP)
+
+Agents such as Claude Code reach the notes at `https://<server>/mcp`. Give each one its own token: in the web client open Settings, and under "Agent access" pick a name, read only or read and write, and optionally a folder. The token is shown once, with the command to add it to Claude Code:
+
+```sh
+claude mcp add --transport http nisaba https://<server>/mcp --header "Authorization: Bearer <agent token>"
+```
+
+Agent tokens only open `/mcp`, and revoking one in Settings stops it at once. The main `NISABA_TOKEN` also works there, with full access. Changes an agent makes show in each note's history under the token's name. The desktop app's local server changes port on every start, so point agents at the server it syncs with. More in [the server README](../crates/nisaba-server/README.md#agents-mcp).
+
 ## Self-hosting with Docker Compose
 
 ```sh

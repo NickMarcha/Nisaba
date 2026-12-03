@@ -19,6 +19,8 @@ Routes:
 - `/api/vault/status`: in vault mode, whether the folder is `missing`, the files the bridge could not import and why, and the deletes the [guard](#mass-delete-guard) is holding back, behind the token (404 otherwise)
 - `POST /api/vault/deletes`: in vault mode, `{"action": "confirm"}` or `{"action": "restore"}` for held-back deletes, behind the token
 - `/api/upstream/status`: with [upstream sync](#upstream-sync), the state of the link, behind the token (404 otherwise)
+- `/api/agent-tokens`: list (`GET`), create (`POST`) and revoke (`DELETE /api/agent-tokens/<id>`) tokens for agents, behind the token. See [Agents (MCP)](#agents-mcp).
+- `/mcp`: the MCP endpoint for agents, with an agent token or the main token
 - `/healthz`: `ok`, no token (with `NISABA_LOOPBACK_ONLY`, behind the token)
 - everything else: the web client from `NISABA_WEB_DIR`, if set, with the prototype server's content security policy plus `'wasm-unsafe-eval'`, which the client needs to run Loro as WebAssembly
 
@@ -49,10 +51,12 @@ Routes:
 
 ## Access checks
 
-Every request to `/sync` and `/api` needs the token, as `Authorization: Bearer <token>` or `?token=` on the WebSocket URL (browsers cannot set headers on a WebSocket). The desktop app turns on two more checks for its local server, since it listens on 127.0.0.1 where any program and any web page in a browser can reach it:
+Every request to `/sync` and `/api` needs the token, as `Authorization: Bearer <token>` or `?token=` on the WebSocket URL (browsers cannot set headers on a WebSocket). `/mcp` takes the main token or an agent token, as `Authorization: Bearer` only; agent tokens work nowhere else. The desktop app turns on two more checks for its local server, since it listens on 127.0.0.1 where any program and any web page in a browser can reach it:
 
 - `NISABA_LOOPBACK_ONLY=1` refuses requests whose `Host` is not a loopback name. A web page that points a DNS name of its own at 127.0.0.1 (DNS rebinding) sends its own name as `Host`, so it gets 403 before the token is even checked.
 - `NISABA_ALLOWED_ORIGINS` limits browsers to the app's own page (`tauri://localhost`, `http://tauri.localhost`). Another page in a browser on the same machine cannot open the WebSocket or call `/api`, even if the token leaked to it.
+
+Both apply to `/mcp` too. MCP clients send no `Origin`, so they only need the token.
 
 Both are off by default, which is what Docker needs: there the server sits behind a reverse proxy or Tailscale with its own host name, and the web client it serves is on the same origin, so browsers send no foreign `Origin`. Turn on `NISABA_ALLOWED_ORIGINS` there only if the page is served from somewhere else. `tests/access.rs` covers both checks.
 
@@ -197,6 +201,63 @@ When `NISABA_UPSTREAM_URL` changes, every local doc is marked and the upstream s
 
 Reconnecting after offline work costs one round trip: in the tests, a 2,000-doc vault with 10 files changed on the desktop and 10 docs changed on the server took 2 messages each way, 2.3 KB up and 1.8 KB down.
 
+## Agents (MCP)
+
+`/mcp` is an [MCP](https://modelcontextprotocol.io) server, so agents such as Claude Code can search, read and change notes. It speaks the Streamable HTTP transport with JSON answers only: each `POST` carries one JSON-RPC message and gets one JSON reply, or 202 for a notification. `GET` gets 405, since there is no event stream. Methods: `initialize`, `ping`, `tools/list`, `tools/call`. Protocol versions 2025-06-18, 2025-03-26 and 2024-11-05.
+
+### Tokens
+
+Each agent gets its own token, made in the web client's Settings ("Agent access") or with the API:
+
+```
+curl -H "Authorization: Bearer $NISABA_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "Claude Code", "access": "write", "folder": "projects/"}' \
+  https://notes.example.com/api/agent-tokens
+```
+
+The answer holds the token (64 hex characters from the OS random source) once. The workspace database keeps its SHA-256 in `agent_tokens`, with the name, the access, the folder, when it was made and when it was last used (written at most once a minute). `DELETE /api/agent-tokens/<id>` revokes it at once.
+
+- `access` is `read` or `write`. A read token does not get the write tools in `tools/list`, and calling one fails.
+- `folder` (optional) is a path prefix such as `projects/`, compared with case. The token sees and changes only notes under it; anything else answers as if it did not exist. Schemas and views in `.nisaba/` are reachable only by tokens without a folder or with `.nisaba/` as their folder.
+- The main `NISABA_TOKEN` works on `/mcp` as the owner: write access to everything, named `owner` in history.
+
+### Tools
+
+| Tool | Does |
+|---|---|
+| `list_notes` | Paths, ids and titles, sorted by path, optionally under a folder (`limit` 200). `.nisaba/` only when asked for |
+| `read_note` | The Markdown file as the server writes it, by `path` or `id` |
+| `search` | Full-text search, best match first, with a snippet (`limit` 20) |
+| `query_notes` | Notes by property, with the [view filter](../../docs/architecture.md#schemas-and-views) conditions joined by `and`/`or` (`type == topic and status != done`) or an `all`/`any`/`not` group, and `sort` such as `due desc, file.name`. Returns path, id, title and properties |
+| `backlinks` | Notes that link to a note |
+| `create_note` | A new note from Markdown. The server gives it an id; an id in the content is replaced. Fails if the path is taken |
+| `update_note` | Replace a whole note. Applied line by line and key by key, like an edit to the file on disk, so edits made elsewhere to other lines are kept |
+| `edit_note` | Replace one exact piece of the body; fails with the number of matches unless there is exactly one |
+| `set_properties` | Set and remove frontmatter properties; a list becomes a list property |
+| `move_note` | Change the path; the id stays |
+| `delete_note` | Mark the note deleted with the version it had seen, as clients do, so an edit made elsewhere meanwhile brings it back |
+
+A tool that fails returns a result with `isError: true` and a message the agent can act on. Paths follow the web client's rules: `.md` is added, no hidden names except `.nisaba/` at the top, nothing Windows cannot store.
+
+### How it works
+
+`src/mcp/replica.rs` is one more client of the workspace actor, like the vault bridge and the upstream link (connection `u64::MAX - 3`, author `mcp`). It starts on the first `/mcp` call, syncs every doc and the manifest, and keeps them current from the actor's updates. An in-memory SQLite index built with `nisaba_core`'s schema and rows serves search, backlinks and queries; it is brought up to date before each read. One thread holds all of this and handles one call at a time.
+
+Writes edit the replica's docs and go to the actor as `update` messages, the same path as any client's edit, so edits beat deletes, path collisions and conflict copies apply to them. A write tool answers after the actor has acked every update it sent, so a read right after it sees the change. Each token edits with its own Loro peer id for the server's run, and its first change also adds that peer to the manifest's `peers` map as `{name: <token name>, client: "agent", device: "MCP", since}`. Commits carry messages such as `mcp: edit_note` and the time, so the history view names the agent and shows what it did.
+
+The replica holds every doc in memory, as the vault bridge does. On a large vault the first call waits for the sync.
+
+### Client setup
+
+Claude Code:
+
+```
+claude mcp add --transport http nisaba https://notes.example.com/mcp \
+  --header "Authorization: Bearer <agent token>"
+```
+
+Other clients need the URL and the header. The desktop app's local server gets a new port on each start, so point agents at the server it syncs with rather than at the app.
+
 ## Code
 
 | Module | Does |
@@ -210,6 +271,7 @@ Reconnecting after offline work costs one round trip: in the tests, a 2,000-doc 
 | `upstream` | Upstream sync: the link to another server |
 | `docmodel` | The doc layout (`body`, `props`, `set:<key>`) and conversion to and from Markdown |
 | `http` | Routes, token, Host and Origin checks, the per-connection loop |
+| `mcp` | The MCP endpoint: `access` (tokens, scopes, path rules), `replica` (the workspace client with every doc), `index` (in-memory SQLite), `tools` |
 | `config` | Environment variables |
 
 One actor per workspace, not per doc: the global `seq`, the manifest rules and the handshake all need one consistent view of the workspace, and a single thread gives that without locks. A `multi` mode would keep a registry of these actors (the `Registry` in `http.rs` already maps names to them) and open them on demand.
@@ -224,4 +286,4 @@ cargo test --test js_interop -- --ignored --nocapture   # needs Node and loro-cr
 
 [tests/README.md](tests/README.md) describes the test harness in `tests/common/`, the spike checks in `tests/scenarios.rs`, the soak test in `tests/soak.rs`, and how to run them.
 
-The integration tests in `tests/sync.rs` start a server on a random port and connect clients built on the `loro` crate. `tests/vault.rs` runs servers in vault mode on temporary folders and edits the files the way editors, agents and git do, with the test client standing in for other devices. `tests/access.rs` checks the token, Host and Origin rules. `tests/upstream.rs` runs three servers: a remote one and two local ones in vault mode with it as their upstream, behind TCP proxies the tests cut and restore to take a device offline. The JavaScript test starts the server and runs `tests/interop.mjs` with `loro-crdt` from `spikes/loro-sync/node_modules`, or from the folder in `LORO_CRDT`.
+The integration tests in `tests/sync.rs` start a server on a random port and connect clients built on the `loro` crate. `tests/vault.rs` runs servers in vault mode on temporary folders and edits the files the way editors, agents and git do, with the test client standing in for other devices. `tests/access.rs` checks the token, Host and Origin rules. `tests/mcp.rs` checks agent tokens and their scopes, the JSON-RPC methods, every tool, and that an agent's edit reaches other clients and the vault folder, merges with a concurrent edit and is named in history. `tests/upstream.rs` runs three servers: a remote one and two local ones in vault mode with it as their upstream, behind TCP proxies the tests cut and restore to take a device offline. The JavaScript test starts the server and runs `tests/interop.mjs` with `loro-crdt` from `spikes/loro-sync/node_modules`, or from the folder in `LORO_CRDT`.

@@ -36,6 +36,8 @@ When it fails it prints the seed and the last 40 operations. The operations come
 | `sync.rs` | Protocol, storage, compaction, the Markdown copy |
 | `vault.rs` | Vault mode: the file bridge, the mass-delete guard |
 | `upstream.rs` | Upstream sync between three servers |
+| `access.rs` | The token, and the Host and Origin checks of the desktop's local server |
+| `mcp.rs` | The MCP endpoint: agent tokens and their scopes, every tool, attribution in history |
 | `js_interop.rs` | A `loro-crdt` client in Node against the server |
 
 ## The harness (`common/`)

@@ -1,5 +1,6 @@
-//! One SQLite file per workspace: the update log, per-doc snapshots, and the
-//! bookkeeping for conflict copies, the Markdown copy and the vault bridge.
+//! One SQLite file per workspace: the update log, per-doc snapshots, the
+//! bookkeeping for conflict copies, the Markdown copy and the vault bridge,
+//! and the tokens agents use for `/mcp`.
 //!
 //! Every row of `updates` is one Loro update for one doc, numbered by a global
 //! `seq`. `AUTOINCREMENT` keeps seqs from being reused after compaction
@@ -55,6 +56,15 @@ CREATE TABLE IF NOT EXISTS vault_files (
     path      TEXT NOT NULL,
     hash      TEXT NOT NULL,
     frontiers BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_tokens (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    hash         TEXT NOT NULL UNIQUE,
+    access       TEXT NOT NULL,
+    folder       TEXT,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER
 );
 ";
 
@@ -461,6 +471,79 @@ impl Storage {
             .execute("DELETE FROM snapshots WHERE doc_id = ?1", [doc_id])?;
         Ok(())
     }
+}
+
+impl Storage {
+    /// Every agent token, oldest first.
+    pub fn agent_tokens(&self) -> Result<Vec<AgentToken>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, hash, access, folder, created_at, last_used_at
+             FROM agent_tokens ORDER BY created_at, id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(AgentToken {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    hash: r.get(2)?,
+                    access: r.get(3)?,
+                    folder: r.get(4)?,
+                    created_at: r.get(5)?,
+                    last_used_at: r.get(6)?,
+                })
+            })?
+            .collect::<Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_agent_token(&self, t: &AgentToken) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO agent_tokens (id, name, hash, access, folder, created_at, last_used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                t.id,
+                t.name,
+                t.hash,
+                t.access,
+                t.folder,
+                t.created_at,
+                t.last_used_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// False when there was no such token.
+    pub fn remove_agent_token(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM agent_tokens WHERE id = ?1", [id])?
+            > 0)
+    }
+
+    pub fn touch_agent_token(&self, id: &str, at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agent_tokens SET last_used_at = ?2 WHERE id = ?1",
+            params![id, at],
+        )?;
+        Ok(())
+    }
+}
+
+/// One row of `agent_tokens`. Only the SHA-256 of the token is stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentToken {
+    pub id: String,
+    pub name: String,
+    /// SHA-256 of the token, in lower-case hex.
+    pub hash: String,
+    /// `read` or `write`.
+    pub access: String,
+    /// Path prefix ending in `/`, or None for the whole vault.
+    pub folder: Option<String>,
+    /// Milliseconds since 1970.
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
 }
 
 /// One row of `vault_files`.

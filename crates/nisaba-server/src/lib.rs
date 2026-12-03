@@ -11,12 +11,14 @@
 //! - [`docmodel`]: doc layout and Markdown projection
 //! - [`http`]: routes, auth and the WebSocket connection loop
 //! - [`upstream`]: upstream sync, this server as a client of another one
+//! - [`mcp`]: the MCP endpoint for agents and its tokens
 
 pub mod config;
 pub mod docmodel;
 pub mod http;
 pub mod manifest;
 pub mod markdown;
+pub mod mcp;
 pub mod protocol;
 pub mod storage;
 pub mod upstream;
@@ -36,6 +38,7 @@ pub struct RunningServer {
     workspaces: Vec<Arc<workspace::Handle>>,
     vault: Option<Arc<vault::Handle>>,
     upstream: Option<Arc<upstream::Handle>>,
+    agents: Option<Arc<mcp::Service>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     serve: tokio::task::JoinHandle<()>,
 }
@@ -110,6 +113,28 @@ impl RunningServer {
                 Some(Arc::new(upstream::start(opts, handle.clone())?))
             }
         };
+        let agents = match mcp::Service::open(
+            handle.clone(),
+            &workspace::db_path(&config.data_dir.join(&config.workspace)),
+            config.busy_timeout,
+        ) {
+            Ok(a) => Arc::new(a),
+            Err(e) => {
+                if let Some(u) = &upstream {
+                    u.stop().await;
+                }
+                let h = handle.clone();
+                let v = vault.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(v) = v {
+                        v.stop();
+                    }
+                    h.stop()
+                })
+                .await;
+                return Err(format!("agent tokens: {e}"));
+            }
+        };
         let mut map = HashMap::new();
         map.insert(handle.name.clone(), handle.clone());
         let app = http::router(
@@ -123,6 +148,7 @@ impl RunningServer {
             config.web_dir.as_deref(),
             vault.clone(),
             upstream.clone(),
+            agents.clone(),
         );
         let listener = match tokio::net::TcpListener::bind(&config.addr).await {
             Ok(l) => l,
@@ -157,6 +183,7 @@ impl RunningServer {
             workspaces: vec![handle],
             vault,
             upstream,
+            agents: Some(agents),
             stop: Some(stop),
             serve,
         })
@@ -190,11 +217,15 @@ impl RunningServer {
         self.upstream.as_deref()
     }
 
-    /// Stop the upstream link, the vault bridge, then the workspaces (which
-    /// closes every socket and the database), then the listener.
+    /// Stop the upstream link, the vault bridge, the MCP replica, then the
+    /// workspaces (which closes every socket and the database), then the
+    /// listener.
     pub async fn shutdown(mut self) {
         if let Some(u) = self.upstream.take() {
             u.stop().await;
+        }
+        if let Some(a) = self.agents.take() {
+            a.stop().await;
         }
         if let Some(v) = self.vault.take() {
             let _ = tokio::task::spawn_blocking(move || v.stop()).await;

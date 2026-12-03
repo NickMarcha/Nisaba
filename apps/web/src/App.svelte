@@ -245,7 +245,7 @@
   });
 
   const vaultName = $derived(app?.vault ? app.vault.split(/[\\/]/).filter(Boolean).pop() ?? app.vault : null);
-  const showSettings = $derived(!!app || !!serverStatus.vault || !!serverStatus.upstream);
+  const showSettings = $derived(!!app || !!serverStatus.vault || !!serverStatus.upstream || !!serverStatus.agentTokens);
   const heldDeletes = $derived(serverStatus.vault?.paused_deletes.count ?? 0);
 
   const statusText = $derived.by(() => {
@@ -357,7 +357,7 @@
     {/if}
 
     {#if section === 'settings'}
-      <SettingsPane status={serverStatus} {app} />
+      <SettingsPane status={serverStatus} {app} {server} />
     {:else if section === 'views'}
       {#if viewId && !viewEntry}
         <Placeholder message={live.state === 'ready' ? 'This view no longer exists.' : 'Loading the index'} />

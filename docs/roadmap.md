@@ -105,8 +105,18 @@ Follow-ups:
 
 ## Phase 5: agents
 
-1. MCP server with scoped tokens.
+1. ~~MCP server with scoped tokens.~~ Done: `/mcp` on the server (Streamable HTTP, JSON answers) with tools to list, read, search and query notes, backlinks, and create, update, edit, move and delete notes or set properties. Tokens are per agent, `read` or `write`, optionally limited to a folder, stored as SHA-256 hashes in the workspace database, and made and revoked in Settings ("Agent access"), which also shows the Claude Code command. The main token works as the owner. Reads come from a replica of every doc kept by an in-process client of the workspace, with an in-memory index from the core; writes are Loro edits sent through the workspace and answered after the ack. Each token edits with its own peer id, registered in the manifest's `peers` map with the token's name, so history names the agent. See [the server README](../crates/nisaba-server/README.md#agents-mcp).
 2. On desktop, host the user's agent CLIs on the vault, with edits attributed in history.
+
+Tests: `tests/mcp.rs` in the server (auth and scopes, every tool, a write reaching another client and the vault folder, a concurrent edit, attribution), and browser checks S5–S6 (create a token in Settings, use it, revoke it), 75 in all.
+
+Follow-ups:
+- the desktop app's local server gets a new port on each start, so an agent pointed at it stops working after a restart; for now agents should use the remote server
+- no SSE stream, server notifications, resources or prompts; batches are not accepted
+- the replica holds every doc in memory and syncs the whole workspace on the first call, which a large vault will feel; it could share the vault bridge's replica in vault mode
+- `[[wikilinks]]` are not rewritten when an agent moves a note (nor when a person does)
+- folder limits compare with case, so `Projects/` and `projects/` are different folders even on Windows
+- tokens belong to one server: a token made on the desktop's local server does not reach the remote one, and the reverse
 
 ## Phase 6: hosting
 
