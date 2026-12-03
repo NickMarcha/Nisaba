@@ -11,8 +11,27 @@
   import { readProps, type PropValue } from '../sync/docmodel.ts';
   import { entryOf } from '../sync/manifest.ts';
   import DiffView from './DiffView.svelte';
+  import type { Unseen } from '../sync/recent.svelte.ts';
 
-  let { doc, id, vault, live, readOnly }: { doc: LoroDoc; id: string; vault: Vault; live: LiveIndex; readOnly: boolean } = $props();
+  let {
+    doc,
+    id,
+    vault,
+    live,
+    readOnly,
+    arrived = null,
+    onHideArrived = () => {},
+  }: {
+    doc: LoroDoc;
+    id: string;
+    vault: Vault;
+    live: LiveIndex;
+    readOnly: boolean;
+    /** Opened from the changes list: what others changed since you were last here. */
+    arrived?: Unseen | null;
+    onHideArrived?: () => void;
+  } = $props();
+  let showArrived = $state(false);
 
   // svelte-ignore state_referenced_locally
   let notices = $state<Notice[]>(readNotices(doc));
@@ -63,8 +82,20 @@
   const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 </script>
 
-{#if notices.length || fileNotes.restored || fileNotes.collision}
+{#if notices.length || fileNotes.restored || fileNotes.collision || arrived}
   <div class="notices" data-testid="notices">
+    {#if arrived}
+      <div class="notice recent" data-testid="notice" data-kind="recent">
+        <span class="text">{names(arrived.peers)} changed this note since you were last here ({arrived.count} change{arrived.count === 1 ? '' : 's'}).</span>
+        <button aria-expanded={showArrived} onclick={() => (showArrived = !showArrived)}>{showArrived ? 'Hide changes' : 'Show changes'}</button>
+        <button onclick={onHideArrived}>Dismiss</button>
+      </div>
+      {#if showArrived}
+        <div class="changes">
+          <DiffView {live} old={bodyAt(doc, arrived.from)} next={doc.getText('body').toString()} oldLabel="before" newLabel="now" />
+        </div>
+      {/if}
+    {/if}
     {#if fileNotes.restored}
       <div class="notice" data-testid="notice" data-kind="restored">
         <span class="text">This note was deleted on another device while it was being edited, so it was brought back.</span>
@@ -137,6 +168,11 @@
     padding: 6px 16px;
     background: #1f1a0e;
     border-left: 3px solid #d4a72c;
+  }
+
+  .notice.recent {
+    background: #16181d;
+    border-left-color: #60a5fa;
   }
 
   .notice + .notice {

@@ -6,6 +6,8 @@
   import NoteEditor from './components/NoteEditor.svelte';
   import PropertiesPanel from './components/PropertiesPanel.svelte';
   import NoticeBar from './components/NoticeBar.svelte';
+  import ChangesList from './components/ChangesList.svelte';
+  import { RecentChanges, type Unseen } from './sync/recent.svelte.ts';
   import LinksPanel from './components/LinksPanel.svelte';
   import SearchResults from './components/SearchResults.svelte';
   import SettingsPane from './components/SettingsPane.svelte';
@@ -14,7 +16,7 @@
   import ViewPane from './views/ViewPane.svelte';
   import { LiveIndex } from './index/live.svelte.ts';
   import { VIEWS_DIR, emptyView, prefs } from './views/viewfile.ts';
-  import type { Session } from './session.ts';
+  import { storeName, type Session } from './session.ts';
   import type { Mode } from './types.ts';
   import { colorClassFor, getName, getServerUrl, setName, setServerUrl, type ServerSettings } from './settings.ts';
 
@@ -29,6 +31,10 @@
   const live = new LiveIndex(session.indexer);
   // svelte-ignore state_referenced_locally
   const serverStatus = new ServerStatus(server);
+  // svelte-ignore state_referenced_locally
+  const recent = new RecentChanges(client, storeName(server), getName);
+  /** The changes entry the open note was opened from, to show what changed. */
+  let arrived = $state<Unseen | null>(null);
   const readOnly = client.readOnly;
   const MODE_KEY = 'nisaba-web-editor-mode';
 
@@ -44,7 +50,7 @@
   let docId = $state<string | null>(null);
   let mode = $state<Mode>((localStorage.getItem(MODE_KEY) as Mode) || 'edit');
   // svelte-ignore state_referenced_locally
-  let section = $state<'notes' | 'views' | 'settings'>(viewId !== null ? 'views' : 'notes');
+  let section = $state<'notes' | 'views' | 'changes' | 'settings'>(viewId !== null ? 'views' : 'notes');
   let update = $state<UpdateInfo | null>(null);
   let error = $state<string | null>(null);
   let serverInput = $state(getServerUrl());
@@ -64,6 +70,7 @@
   }
 
   function select(id: string | null) {
+    if (id !== arrived?.id) arrived = null;
     selectedId = id;
     seenListed = false;
     section = 'notes';
@@ -77,8 +84,8 @@
     history.replaceState(null, '', `#view=${viewId ? encodeURIComponent(viewId) : 'all'}`);
   }
 
-  function showSection(s: 'notes' | 'views' | 'settings') {
-    if (s === 'settings') section = 'settings';
+  function showSection(s: 'notes' | 'views' | 'changes' | 'settings') {
+    if (s === 'settings' || s === 'changes') section = s;
     else if (s === 'views') showView(viewId ?? prefs.get<string>('last', ''));
     else if (selectedId) select(selectedId);
     else section = 'notes';
@@ -112,6 +119,7 @@
   $effect(() => {
     const offs = [
       () => live.destroy(),
+      () => recent.destroy(),
       () => serverStatus.stop(),
       vault.onFilesChange(() => (files = vault.files())),
       client.onStatus(() => {
@@ -154,6 +162,20 @@
       cancelled = true;
     };
   });
+
+  // The open note gets no "changed" marker; leaving it counts as having seen it.
+  $effect(() => {
+    const id = docId;
+    if (!id) return;
+    recent.open = id;
+    recent.seen(id);
+    return () => {
+      recent.seen(id);
+      if (recent.open === id) recent.open = null;
+    };
+  });
+  const unseenCount = $derived(Object.keys(recent.unseen).length);
+  const unseenIds = $derived(new Set(Object.keys(recent.unseen)));
 
   const selectedPath = $derived(files.find((f) => f.id === selectedId)?.path ?? null);
   const paths = $derived(files.map((f) => f.path));
@@ -257,8 +279,13 @@
     <div class="tabs" role="tablist">
       <button role="tab" aria-selected={section === 'notes'} class:active={section === 'notes'} onclick={() => showSection('notes')} data-testid="tab-notes">Notes</button>
       <button role="tab" aria-selected={section === 'views'} class:active={section === 'views'} onclick={() => showSection('views')} data-testid="tab-views">Views</button>
+      <button role="tab" aria-selected={section === 'changes'} class:active={section === 'changes'} onclick={() => showSection('changes')} data-testid="tab-changes" title="Notes others changed since you were last here">
+        Changes{#if unseenCount}<span class="count" data-testid="changes-count">{unseenCount}</span>{/if}
+      </button>
     </div>
-    {#if section === 'views'}
+    {#if section === 'changes'}
+      <ChangesList {recent} {vault} {files} onOpen={(u) => { select(u.id); arrived = u; }} />
+    {:else if section === 'views'}
       <div class="views" data-testid="view-list">
         <button class="row" class:selected={viewId === ''} onclick={() => showView(null)} data-testid="view-all">All notes</button>
         {#each live.views as v (v.id)}
@@ -276,7 +303,7 @@
       {#if query.trim()}
         <SearchResults {live} {query} {selectedId} onSelect={select} />
       {:else}
-        <NoteList {files} {selectedId} {readOnly} onSelect={select} onRename={rename} onDelete={remove} />
+        <NoteList {files} {selectedId} {readOnly} unseen={unseenIds} onSelect={select} onRename={rename} onDelete={remove} />
       {/if}
     {/if}
     <footer>
@@ -346,7 +373,7 @@
         </div>
       </div>
       {#key docId}
-        <NoticeBar {doc} id={docId} {vault} {live} {readOnly} />
+        <NoticeBar {doc} id={docId} {vault} {live} {readOnly} arrived={arrived?.id === docId ? arrived : null} onHideArrived={() => (arrived = null)} />
         <PropertiesPanel {doc} {vault} {readOnly} {live} />
         <NoteEditor {doc} id={docId} {client} {readOnly} {mode} {user} files={paths} />
         <LinksPanel {live} id={docId} onOpen={select} />
@@ -502,6 +529,15 @@
   .tabs button:hover {
     background: none;
     color: #f5f5f5;
+  }
+
+  .tabs .count {
+    margin-left: 6px;
+    padding: 0 5px;
+    font-size: 11px;
+    color: #0a0a0a;
+    background: #d4a72c;
+    border-radius: 8px;
   }
 
   .tabs button.active {

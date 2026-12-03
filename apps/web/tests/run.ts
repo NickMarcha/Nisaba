@@ -19,6 +19,7 @@
 //   T  one writing tab per browser
 //   S  settings: vault status, held-back mass deletes restored and confirmed from the UI
 //   P  2,000-row table: first sync, index build, render time
+//   R  changes since you were last here: marker, Changes tab, after a reload
 //   N  merge notices: a property and a line both sides changed offline, dismiss, use one side's version
 import fs from 'node:fs';
 import os from 'node:os';
@@ -448,7 +449,7 @@ try {
   }
 
   // ---------- browser ----------
-  const needBrowser = ['A', 'B', 'C', 'V', 'D', 'I', 'W', 'T', 'S', 'P', 'N'].some(want);
+  const needBrowser = ['A', 'B', 'C', 'V', 'D', 'I', 'W', 'T', 'S', 'P', 'N', 'R'].some(want);
   if (needBrowser) {
     browser = await launchBrowser();
     const newContext = async (name: string, token = server.token) => {
@@ -1041,6 +1042,63 @@ try {
       const w = await p1.evaluate(() => (window as any).__nisaba.session.indexer.stats);
       check('P3', `The open writer tab indexed the ${N} files that arrived from disk`, writerIndexed !== false, `${ms(writerIndexed)}; ${w.indexed} docs in ${w.applies} writes, ${(w.workerMs / 1000).toFixed(1)} s in the worker`);
       await ctx3.close();
+    }
+
+    // ---------- R. changes since you were last here ----------
+    if (want('R')) {
+      const bo = await nodeClient('Bo');
+      const x = bo.vault.create('recent/x.md', 'x line\n');
+      const y = bo.vault.create('recent/y.md', 'y line\n');
+      const dx = await bo.client.getDoc(x.id);
+      const dy = await bo.client.getDoc(y.id);
+      const append = (doc: LoroDoc, text: string) => {
+        const t = doc.getText('body');
+        t.insert(t.length, text);
+        doc.commit();
+      };
+      const marked = (p: Page, id: string) => p.locator(`[data-testid=note-list] [data-id="${id}"] [data-testid=unseen-marker]`).count();
+
+      // Live: a note changed while another one is open.
+      await waitFor(async () => (await p1.locator(`[data-testid=note-list] [data-id="${y.id}"]`).count()) === 1, 10_000);
+      await openNote(p1, x.id);
+      await openNote(p1, y.id);
+      await sleep(1100);
+      append(dx, 'from Bo\n');
+      // Other sections changed other notes, so the count is at least one.
+      const live1 = await waitFor(async () => (await marked(p1, x.id)) === 1 && Number(await p1.locator('[data-testid=changes-count]').textContent()) >= 1, 10_000);
+      check('R1', 'A note someone else changed while another note is open gets a marker and counts in the Changes tab', live1 !== false, ms(live1));
+
+      await p1.click('[data-testid=tab-changes]');
+      const item = p1.locator(`[data-testid=change-item][data-id="${x.id}"]`);
+      const named = ((await item.textContent()) ?? '').includes('Bo');
+      await item.click();
+      await p1.waitForFunction((id) => (window as any).__nisabaEditor?.id === id, x.id, { timeout: 10_000 });
+      const bar = p1.locator('[data-testid=notice][data-kind=recent]');
+      await bar.locator('button:has-text("Show changes")').click();
+      const diff = await waitFor(async () => ((await p1.locator('[data-testid=diff]').textContent()) ?? '').includes('from Bo'), 5000);
+      await notesTab(p1);
+      const cleared = (await marked(p1, x.id)) === 0 && (await p1.locator(`[data-testid=change-item][data-id="${x.id}"]`).count()) === 0;
+      check('R2', 'The Changes list names who changed the note; opening it shows what changed and clears the marker', named && diff !== false && cleared, `named ${named}, diff ${ms(diff)}, cleared ${cleared}`);
+
+      // Away: a note changed while this browser was closed.
+      const ctxR = await newContext('Cy');
+      let pr = await ctxR.newPage();
+      attach(pr, 'Cy');
+      await pr.goto(`${server.page}/#note=${x.id}`);
+      await pr.waitForFunction(() => (window as any).__nisaba?.session.client.status === 'online', null, { timeout: 20_000 });
+      await sleep(500);
+      await pr.close();
+      await sleep(1100);
+      append(dy, 'while Cy was away\n');
+      await waitFor(() => readIfExists(fileAt('recent/y.md'))?.includes('while Cy was away'), 5000);
+      pr = await ctxR.newPage();
+      attach(pr, 'Cy');
+      await pr.goto(`${server.page}/#note=${x.id}`);
+      const away = await waitFor(async () => (await marked(pr, y.id)) === 1, 15_000);
+      const notX = (await marked(pr, x.id)) === 0;
+      check('R3', 'After closing and reopening the app, a note others changed meanwhile is marked, and the open note is not', away !== false && notX, `${ms(away)}, open note unmarked ${notX}`);
+      await ctxR.close();
+      await bo.client.close();
     }
   }
   exitCode = results.every((r) => r.ok) ? 0 : 1;

@@ -9,6 +9,7 @@
     files,
     selectedId,
     readOnly,
+    unseen = new Set(),
     onSelect,
     onRename,
     onDelete,
@@ -16,6 +17,8 @@
     files: FileEntry[];
     selectedId: string | null;
     readOnly: boolean;
+    /** Notes others changed since this device was last here. */
+    unseen?: Set<string>;
     onSelect: (id: string) => void;
     /** Returns an error message, or null when the rename went through. */
     onRename: (id: string, path: string) => string | null;
@@ -131,6 +134,7 @@
       oncontextmenu={(e) => openMenu(e, node.entry)}
     >
       {node.name.replace(/\.md$/i, '')}
+      {#if unseen.has(node.entry.id)}<span class="unseen" data-testid="unseen-marker" title="Changed by others since you were last here"></span>{/if}
     </button>
   {/if}
 {/snippet}
@@ -176,6 +180,15 @@
   .row.selected {
     background: #2a2a2a;
     color: #f5f5f5;
+  }
+
+  .unseen {
+    flex-shrink: 0;
+    width: 6px;
+    height: 6px;
+    margin-left: auto;
+    border-radius: 50%;
+    background: #d4a72c;
   }
 
   .chevron {
