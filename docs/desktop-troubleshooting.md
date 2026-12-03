@@ -44,7 +44,7 @@ To make that permanent, copy `/usr/share/applications/Nisaba.desktop` to `~/.loc
 
 ## Generic icon in the taskbar on Linux
 
-The window's Wayland app id and X11 class are `Nisaba`, the name of the installed `Nisaba.desktop`, which has `StartupWMClass=Nisaba`. A window shown with a generic icon means no desktop file of that name is installed: the binary was started straight from a build folder, or the AppImage was not integrated. Installing the `.deb`, `.rpm` or AUR package fixes it. Version 0.1.2 and earlier used `nisaba-desktop` as the app id, which matched no desktop file.
+The window's Wayland app id and X11 class are `Nisaba`, the name of the installed `Nisaba.desktop`, which has `StartupWMClass=Nisaba`. A window shown with a generic icon means no desktop file of that name is installed: the binary was started straight from a build folder, or the AppImage was not integrated. Installing the `.deb`, `.rpm` or AUR package fixes it. If you copy `Nisaba.desktop` and the icon into `~/.local/share` by hand instead, KDE Plasma only picks up the new icon after you log out and back in (or run `kbuildsycoca6`). Version 0.1.2 and earlier used `nisaba-desktop` as the app id, which matched no desktop file.
 
 ## Search index in memory
 

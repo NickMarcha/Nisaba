@@ -135,7 +135,7 @@ async function open(arg: Requests['open'][0]): Promise<OpenResult> {
   let rebuilt = false;
   if (arg.persist) {
     if (typeof navigator.storage?.getDirectory !== 'function') {
-      reason = 'This browser has no origin private file system.';
+      reason = 'This webview or browser has no origin private file system (OPFS).';
       fallback = 'missing';
     } else {
       try {
