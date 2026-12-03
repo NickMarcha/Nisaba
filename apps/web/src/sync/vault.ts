@@ -3,7 +3,7 @@
 // that the sync client sends like any other; there is no REST write.
 import type { LoroDoc } from 'loro-crdt';
 import type { SyncClient } from './client.ts';
-import { NON_EDITOR_ORIGIN, deleteProp, initDoc, setProp, type PropValue } from './docmodel.ts';
+import { NON_EDITOR_ORIGIN, deleteProp, initDoc, orderKeys, setProp, type PropValue } from './docmodel.ts';
 import { addFile, deleteFile, freePath, liveFiles, newId, normalisePath, renameFile, type FileEntry } from './manifest.ts';
 
 export class Vault {
@@ -51,7 +51,7 @@ export class Vault {
     // The doc first, so the server never sees an entry without a doc.
     const doc = this.client.createDoc(id);
     initDoc(doc, id, text);
-    if (Object.keys(props).length) this.updateProps(doc, props, [], 'create');
+    if (Object.keys(props).length) this.updateProps(doc, props, [], 'create', Object.keys(props));
     const path = freePath(this.manifest, norm.path);
     addFile(this.manifest, id, path);
     this.manifest.commit({ origin: NON_EDITOR_ORIGIN + 'create', message: `create ${path}` });
@@ -86,12 +86,13 @@ export class Vault {
     doc.commit({ origin: NON_EDITOR_ORIGIN + 'props', message: `set ${key}` });
   }
 
-  /** Set and remove several properties in one commit. */
-  updateProps(doc: LoroDoc, set: Record<string, PropValue>, remove: string[] = [], message = 'update properties'): void {
+  /** Set and remove several properties in one commit. With `order`, those keys go first, in that order. */
+  updateProps(doc: LoroDoc, set: Record<string, PropValue>, remove: string[] = [], message = 'update properties', order?: string[]): void {
     this.writable();
     if ('id' in set || remove.includes('id')) throw new Error('The id cannot be changed.');
     for (const [k, v] of Object.entries(set)) setProp(doc, k, v);
     for (const k of remove) deleteProp(doc, k);
+    if (order) orderKeys(doc, order);
     doc.commit({ origin: NON_EDITOR_ORIGIN + 'props', message });
   }
 

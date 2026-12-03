@@ -460,10 +460,10 @@ pub fn view_props(view: &View) -> Props {
     let mut p = Props::new();
     p.insert("nisaba_view".into(), PropValue::Int(VIEW_FORMAT));
     p.insert("type".into(), "view".into());
-    p.insert("layout".into(), view.layout.name().into());
     if let Some(name) = &view.name {
         p.insert("name".into(), name.as_str().into());
     }
+    p.insert("layout".into(), view.layout.name().into());
     if !view.filter.is_empty() {
         p.insert("filter".into(), view.filter.to_prop());
     }
@@ -734,11 +734,9 @@ mod tests {
         let v = parse_view(&parse(V1).props).unwrap();
         let props = view_props(&v);
         let md = project(&props, "");
-        // The settings in the order the projection writes them.
-        assert_eq!(
-            md,
-            "---\ncolumns:\n  - file.name\n  - status\n  - owner\nfilter:\n  all:\n    - type == topic\n    - any:\n        - status != done\n        - priority >= 3\n    - not:\n        - owner is empty\ngroup_by: status\nlayout: kanban\nname: Board\nnisaba_view: 1\nsort:\n  - release_date desc\n  - file.name asc\ntype: view\n---\n"
-        );
+        // The settings in the order `view_props` gives them, which is the
+        // order of V1.
+        assert_eq!(md, V1);
         // Parsing the file gives the same properties, so a host that
         // re-reads it makes no edits, and the same view.
         let back = parse(&md).props;

@@ -236,6 +236,47 @@ pub fn plan_list(current: &[ListEntry], want: &[String]) -> ListPlan {
     plan
 }
 
+/// Stands in for a missing position when ordering frontmatter keys. It
+/// sorts after every key `key_between` makes and is not a valid key, so a
+/// plan that would need a key next to it gives every key a new position.
+const UNPLACED: &str = "~";
+
+fn key_pos(e: &ListEntry) -> &str {
+    if e.pos.is_empty() {
+        UNPLACED
+    } else {
+        &e.pos
+    }
+}
+
+/// Sort frontmatter keys into file order: keys with a position by
+/// position, then keys without one by name. `id` is not part of this; hosts
+/// write it first.
+///
+/// Unlike list values, a key without a position goes last. Docs from before
+/// keys kept their order have none, so they read sorted by name, as they
+/// were written; a key added later by a client that does not place it
+/// lands at the end.
+pub fn sort_keys(entries: &mut [ListEntry]) {
+    entries.sort_by(|a, b| {
+        key_pos(a)
+            .cmp(key_pos(b))
+            .then_with(|| a.value.cmp(&b.value))
+    });
+}
+
+/// The positions to set so that the keys `current` (each with its position,
+/// `""` for none) read in the order `want`, as `plan_list` does for list
+/// values. Keys in `want` that are not in `current` are placed too. Reading
+/// back keys in the order they already have sets nothing.
+pub fn plan_keys(current: &[ListEntry], want: &[String]) -> Vec<ListEntry> {
+    let current: Vec<ListEntry> = current
+        .iter()
+        .map(|e| ListEntry::new(e.value.as_str(), key_pos(e)))
+        .collect();
+    plan_list(&current, want).place
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +469,49 @@ mod tests {
             assert_eq!(again, ListPlan::default());
             cur = next_cur;
         }
+    }
+
+    #[test]
+    fn keys_without_positions_go_last_by_name() {
+        let mut e = entries(&[("b", ""), ("z", "V"), ("a", ""), ("y", "k")]);
+        sort_keys(&mut e);
+        let names: Vec<&str> = e.iter().map(|e| e.value.as_str()).collect();
+        assert_eq!(names, ["z", "y", "a", "b"]);
+    }
+
+    /// The key order after applying `place` to `current`.
+    fn apply_keys(current: &[ListEntry], place: &[ListEntry]) -> Vec<String> {
+        let mut out: Vec<ListEntry> = current
+            .iter()
+            .filter(|e| !place.iter().any(|p| p.value == e.value))
+            .cloned()
+            .collect();
+        out.extend(place.iter().cloned());
+        sort_keys(&mut out);
+        out.into_iter().map(|e| e.value).collect()
+    }
+
+    #[test]
+    fn plan_keys_orders_and_leaves_sorted_old_docs_alone() {
+        // Old doc read in its sorted order: nothing to do.
+        let old = entries(&[("a", ""), ("b", ""), ("c", "")]);
+        assert!(plan_keys(&old, &strings(&["a", "b", "c"])).is_empty());
+        // The file has another order: every key gets a position.
+        let want = strings(&["c", "a", "b"]);
+        let place = plan_keys(&old, &want);
+        assert_eq!(place.len(), 3);
+        assert_eq!(apply_keys(&old, &place), want);
+        // Placed keys, one new key at the end: only that key is placed.
+        let placed: Vec<ListEntry> = place.clone();
+        let want = strings(&["c", "a", "b", "d"]);
+        let more = plan_keys(&placed, &want);
+        assert_eq!(more.len(), 1);
+        assert_eq!(more[0].value, "d");
+        assert_eq!(apply_keys(&placed, &more), want);
+        // A new key without a position, added by another client, reads last
+        // and a file in that order needs nothing.
+        let mut with_new = placed.clone();
+        with_new.push(ListEntry::new("e", ""));
+        assert!(plan_keys(&with_new, &strings(&["c", "a", "b", "e"])).is_empty());
     }
 }

@@ -146,3 +146,23 @@ export function planList(currentIn: ListEntry[], want: string[]): ListPlan {
   plan.place = place;
   return plan;
 }
+
+// Frontmatter key order (`sort_keys` and `plan_keys` in Rust). Keys without a
+// position go after the others, by name; "~" stands in for them, which sorts
+// after every key and is not one, so planning next to it gives every key a
+// new position.
+const UNPLACED = '~';
+const keyPos = (pos: string) => (pos === '' ? UNPLACED : pos);
+
+/** Sort frontmatter keys into file order: by position, then keys without one by name. */
+export function sortKeys(entries: ListEntry[]): ListEntry[] {
+  return entries.sort((a, b) => byCodePoint(keyPos(a.pos), keyPos(b.pos)) || byCodePoint(a.value, b.value));
+}
+
+/** The positions to set so that keys read in the order `want`. */
+export function planKeys(current: ListEntry[], want: string[]): ListEntry[] {
+  return planList(
+    current.map((e) => ({ value: e.value, pos: keyPos(e.pos) })),
+    want,
+  ).place;
+}

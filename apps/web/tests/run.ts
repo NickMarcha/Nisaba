@@ -27,7 +27,7 @@ import type { Browser, BrowserContext, Page } from 'playwright-core';
 import { SyncClient } from '../src/sync/client.ts';
 import { MemoryStorage } from '../src/sync/store.ts';
 import { Vault } from '../src/sync/vault.ts';
-import { readProps, type Props } from '../src/sync/docmodel.ts';
+import { keyOrder, readProps, type Props } from '../src/sync/docmodel.ts';
 import { planList, type ListEntry } from '../src/sync/order.ts';
 import {
   DESKTOP_CRATE,
@@ -311,6 +311,36 @@ try {
     fs.writeFileSync(fileAt('model/values.md'), reorderedText);
     const fromDisk = await waitFor(() => JSON.stringify(readProps(doc).pair) === '["x","a","b","c"]', 5000);
     check('M12', 'A reorder made in the file on disk reaches the TypeScript doc in that order', fromDisk !== false, `doc ${JSON.stringify(readProps(doc).pair)}, file ${JSON.stringify(listOnDisk('model/values.md', 'pair'))}`);
+
+    // Frontmatter keys keep the file's order, read the same in both languages.
+    const keysOnDisk = () =>
+      frontOf('model/values.md')
+        .split('\n')
+        .filter((l) => /^[^\s#-][^:]*:/.test(l))
+        .map((l) => l.slice(0, l.indexOf(':')));
+    let diskKeys = keysOnDisk();
+    check('M14', 'Key order read in TypeScript equals the key order in the file the server wrote', JSON.stringify(keyOrder(doc)) === JSON.stringify(diskKeys), `ts ${JSON.stringify(keyOrder(doc))} file ${JSON.stringify(diskKeys)}`);
+    vault.setProp(doc, 'added_last', 'yes');
+    const lastOnDisk = await waitFor(() => keysOnDisk().at(-1) === 'added_last', 5000);
+    disk = await settle('model/values.md');
+    diskKeys = keysOnDisk();
+    const [k1, k2] = diskKeys.slice(1, 3);
+    const lines14 = disk.split('\n');
+    const at = (k: string) => lines14.findIndex((l) => l.startsWith(`${k}:`));
+    // Move the first key after id to just before the second one's next key:
+    // swap the two keys' blocks, keeping their values.
+    const block = (k: string) => {
+      const i = at(k);
+      let j = i + 1;
+      while (j < lines14.length && /^\s/.test(lines14[j])) j++;
+      return [i, j] as const;
+    };
+    const [a0, a1] = block(k1);
+    const [b0, b1] = block(k2);
+    const swapped = [...lines14.slice(0, a0), ...lines14.slice(b0, b1), ...lines14.slice(a0, a1), ...lines14.slice(b1)].join('\n');
+    fs.writeFileSync(fileAt('model/values.md'), swapped);
+    const movedBack = await waitFor(() => JSON.stringify(keyOrder(doc).slice(1, 3)) === JSON.stringify([k2, k1]), 5000);
+    check('M15', 'A key added from TypeScript is written last, and keys moved in the file on disk reach the TypeScript doc in that order', lastOnDisk !== false && movedBack !== false, `file ${JSON.stringify(keysOnDisk())}, ts ${JSON.stringify(keyOrder(doc))}`);
 
     // The position plan in TypeScript equals the one in the Rust core, on random lists.
     const core = await import('../src/generated/nisaba-core/nisaba_core.js');
@@ -715,22 +745,22 @@ try {
       const expected = [
         '---',
         `id: ${viewId}`,
+        'nisaba_view: 1',
+        'type: view',
+        'name: Pipeline',
+        'layout: calendar',
+        'filter:',
+        '  all:',
+        '    - type == topic',
         'columns:',
         '  - file.name',
         '  - status',
         '  - priority',
         '  - release_date',
-        'date_property: release_date',
-        'filter:',
-        '  all:',
-        '    - type == topic',
-        'group_by: status',
-        'layout: calendar',
-        'name: Pipeline',
-        'nisaba_view: 1',
         'sort:',
         '  - priority desc',
-        'type: view',
+        'group_by: status',
+        'date_property: release_date',
         '---',
         '',
       ].join('\n');

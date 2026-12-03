@@ -42,7 +42,9 @@ pub use index::{
     file_name, index_rows, IndexRows, LinkRow, PropRow, RecordRow, TagRow, TaskRow, ValueType,
     SCHEMA_SQL, SCHEMA_VERSION,
 };
-pub use order::{key_between, keys_between, plan_list, sort_entries, ListEntry, ListPlan};
+pub use order::{
+    key_between, keys_between, plan_keys, plan_list, sort_entries, sort_keys, ListEntry, ListPlan,
+};
 pub use query::fts_query;
 pub use schema::{parse_schema, PropertyDef, PropertyType, Schema};
 pub use value::{PropValue, Props, YAML_KEY};

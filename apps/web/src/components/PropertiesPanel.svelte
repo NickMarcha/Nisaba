@@ -7,7 +7,7 @@
   // when the note does not have them yet. Other properties follow as text,
   // number, checkbox or list.
   import type { LoroDoc } from 'loro-crdt';
-  import { readProps, sortedKeys, type PropValue, type Props } from '../sync/docmodel.ts';
+  import { keyOrder, readProps, type PropValue, type Props } from '../sync/docmodel.ts';
   import type { Vault } from '../sync/vault.ts';
   import type { LiveIndex } from '../index/live.svelte.ts';
   import type { PropertyDef } from '../index/types.ts';
@@ -19,6 +19,8 @@
 
   // svelte-ignore state_referenced_locally
   let props = $state<Props>(readProps(doc));
+  // svelte-ignore state_referenced_locally
+  let order = $state<string[]>(keyOrder(doc));
   let error = $state<string | null>(null);
   let newKey = $state('');
   let newKind = $state<Kind>('text');
@@ -28,14 +30,19 @@
 
   $effect(() => {
     const d = doc;
-    props = readProps(d);
-    return d.subscribe(() => (props = readProps(d)));
+    const read = () => {
+      const p = readProps(d);
+      props = p;
+      order = keyOrder(d, p);
+    };
+    read();
+    return d.subscribe(read);
   });
 
   const schema = $derived(live.schemaFor(props.type));
   const typed = $derived(schema?.properties.filter((p) => p.key !== 'type') ?? []);
   const typedKeys = $derived(new Set(typed.map((p) => p.key)));
-  const keys = $derived(sortedKeys(props).filter((k) => k !== 'id' && !typedKeys.has(k)));
+  const keys = $derived(order.filter((k) => k !== 'id' && !typedKeys.has(k)));
 
   // Names of the records a relation can point at, for the suggestions.
   $effect(() => {

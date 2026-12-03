@@ -141,7 +141,8 @@
           if (have[k] !== undefined) remove.push(k);
         } else if (JSON.stringify(want[k]) !== JSON.stringify(have[k])) set[k] = want[k];
       }
-      if (Object.keys(set).length || remove.length) vault.updateProps(doc, set, remove, converting ? 'edit view (new format)' : 'edit view');
+      // Settings go in the order the core gives them, so view files read the same everywhere.
+      if (Object.keys(set).length || remove.length) vault.updateProps(doc, set, remove, converting ? 'edit view (new format)' : 'edit view', Object.keys(want));
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }

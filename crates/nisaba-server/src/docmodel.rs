@@ -12,9 +12,14 @@
 //!   counts as on with position `""`, so such a list reads sorted, as it
 //!   did. An entry is turned into a map only when an edit gives it a
 //!   position.
+//! - `keys`: position key per frontmatter key, so the file keeps its key
+//!   order (`nisaba_core::sort_keys`). `id` has none; it is always first.
+//!   Keys without a position come after the others, by name, so docs from
+//!   before keys kept their order read sorted, as they were written.
 //!
 //! `apps/web/src/sync/docmodel.ts` is the same model in TypeScript.
 
+use loro::LoroMapValue;
 use loro::{LoroDoc, LoroMap, LoroValue, ValueOrContainer};
 use nisaba_core::{ListEntry, OffsetUnit, PropValue, Props, YAML_KEY};
 
@@ -23,9 +28,10 @@ pub const PROPS: &str = "props";
 pub const SET_PREFIX: &str = "set:";
 pub const ON: &str = "on";
 pub const POS: &str = "pos";
+pub const KEYS: &str = "keys";
 
 /// The values of a `set:` map that are switched on, in list order.
-fn list_entries(set: &loro::LoroMapValue) -> Vec<ListEntry> {
+fn list_entries(set: &LoroMapValue) -> Vec<ListEntry> {
     let mut on: Vec<ListEntry> = set
         .iter()
         .filter_map(|(value, v)| match v {
@@ -69,7 +75,74 @@ pub fn read_props(doc: &LoroDoc) -> Props {
             PropValue::List(on.into_iter().map(|e| PropValue::String(e.value)).collect()),
         );
     }
-    props
+    let positions = match root.get(KEYS) {
+        Some(LoroValue::Map(m)) => Some(m),
+        _ => None,
+    };
+    let mut order = key_entries(positions, props.keys().filter(|k| k.as_str() != "id"));
+    nisaba_core::sort_keys(&mut order);
+    let mut out = Props::with_capacity(props.len());
+    if let Some(id) = props.shift_remove("id") {
+        out.insert("id".to_string(), id);
+    }
+    for e in order {
+        if let Some(v) = props.shift_remove(&e.value) {
+            out.insert(e.value, v);
+        }
+    }
+    out
+}
+
+/// Each key with its position from the `keys` map, `""` for none.
+fn key_entries<'a>(
+    positions: Option<&LoroMapValue>,
+    keys: impl Iterator<Item = &'a String>,
+) -> Vec<ListEntry> {
+    keys.map(|k| {
+        let pos = match positions.and_then(|m| m.get(k)) {
+            Some(LoroValue::String(p)) => p.to_string(),
+            _ => String::new(),
+        };
+        ListEntry::new(k.as_str(), pos)
+    })
+    .collect()
+}
+
+/// Give keys positions so that they read in the order `props` has them,
+/// and drop the positions of keys that are gone. Keys already in that order
+/// make no edits.
+fn set_key_order(doc: &LoroDoc, props: &Props) {
+    // Read through the root value: `get_map` would add an empty `keys` map to
+    // this doc's state only, and peers would no longer read the same doc.
+    let positions = match doc.get_deep_value() {
+        LoroValue::Map(root) => match root.get(KEYS) {
+            Some(LoroValue::Map(m)) => Some(m.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let want: Vec<String> = props
+        .keys()
+        .filter(|k| k.as_str() != "id")
+        .cloned()
+        .collect();
+    let current = key_entries(positions.as_ref(), want.iter());
+    let place = nisaba_core::plan_keys(&current, &want);
+    let gone: Vec<&String> = positions
+        .iter()
+        .flat_map(|m| m.keys())
+        .filter(|k| !props.contains_key(*k) || k.as_str() == "id")
+        .collect();
+    if place.is_empty() && gone.is_empty() {
+        return;
+    }
+    let map = doc.get_map(KEYS);
+    for e in place {
+        let _ = map.insert(&e.value, e.pos.as_str());
+    }
+    for k in gone {
+        let _ = map.delete(k);
+    }
 }
 
 /// The Markdown file for a doc, in `nisaba_core::project`'s normalised style.
@@ -280,6 +353,7 @@ pub fn apply_parsed(doc: &LoroDoc, props: &Props, body: &str) {
             clear_list(doc, k);
         }
     }
+    set_key_order(doc, props);
 }
 
 #[cfg(test)]
@@ -486,5 +560,69 @@ mod tests {
             |d| set_list(d, "tags", &strings(&["a", "c"])),
         );
         assert_eq!(list(&x, "tags"), ["a", "c"]);
+    }
+
+    #[test]
+    fn keys_keep_the_order_of_the_file() {
+        let md = "---\nid: x\ntitle: T\nstatus: open\ntags:\n  - b\n  - a\naccount: 3\n---\nhi\n";
+        let doc = doc_from(md);
+        assert_eq!(project(&doc), md);
+        assert!(!edits(&doc, md));
+        // A file without an id: the id goes first, the rest stay put.
+        let doc = doc_from("---\nzeta: 1\nalpha: 2\n---\nhi\n");
+        doc.get_map(PROPS).insert("id", "n1").unwrap();
+        doc.commit();
+        assert_eq!(project(&doc), "---\nid: n1\nzeta: 1\nalpha: 2\n---\nhi\n");
+    }
+
+    #[test]
+    fn a_key_moved_on_disk_moves_and_a_removed_key_loses_its_position() {
+        let doc = doc_from("---\nid: x\nc: 1\nb: 2\na: 3\n---\n");
+        let md = "---\nid: x\nb: 2\nc: 1\na: 3\n---\n";
+        assert!(edits(&doc, md));
+        assert_eq!(project(&doc), md);
+        assert!(edits(&doc, "---\nid: x\nb: 2\na: 3\n---\n"));
+        assert!(doc.get_map(KEYS).get("c").is_none());
+        assert_eq!(project(&doc), "---\nid: x\nb: 2\na: 3\n---\n");
+    }
+
+    #[test]
+    fn old_docs_read_keys_sorted_and_a_new_key_goes_last() {
+        // Before keys kept their order there is no `keys` map.
+        let doc = LoroDoc::new();
+        let props = doc.get_map(PROPS);
+        for (k, v) in [("id", "x"), ("zeta", "z"), ("alpha", "a")] {
+            props.insert(k, v).unwrap();
+        }
+        doc.commit();
+        let md = "---\nid: x\nalpha: a\nzeta: z\n---\n";
+        assert_eq!(project(&doc), md);
+        assert!(!edits(&doc, md));
+        // A client that sets a key without a position: it reads last.
+        let doc = doc_from("---\nid: x\nzeta: z\nalpha: a\n---\n");
+        doc.get_map(PROPS).insert("beta", "b").unwrap();
+        doc.commit();
+        let md = "---\nid: x\nzeta: z\nalpha: a\nbeta: b\n---\n";
+        assert_eq!(project(&doc), md);
+        assert!(!edits(&doc, md));
+    }
+
+    #[test]
+    fn keys_added_on_two_peers_both_land_and_converge() {
+        let doc = doc_from("---\nid: x\nb: 1\na: 2\n---\n");
+        let (x, y) = concurrently(
+            &doc,
+            |d| {
+                apply_markdown(d, "---\nid: x\nb: 1\nfrom_x: 1\na: 2\n---\n");
+            },
+            |d| {
+                apply_markdown(d, "---\nid: x\nb: 1\na: 2\nfrom_y: 1\n---\n");
+            },
+        );
+        assert_eq!(project(&x), project(&y));
+        assert_eq!(
+            project(&x),
+            "---\nid: x\nb: 1\nfrom_x: 1\na: 2\nfrom_y: 1\n---\n"
+        );
     }
 }

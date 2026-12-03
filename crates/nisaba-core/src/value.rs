@@ -9,8 +9,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Frontmatter properties in the order they appear in the file.
 ///
-/// `parse` keeps file order. `project` writes `id` first and sorts the rest,
-/// so order does not matter for equality (`IndexMap` equality ignores order).
+/// `parse` keeps file order. `project` writes `id` first and the rest in map
+/// order. Equality ignores order (`IndexMap` equality does).
 pub type Props = IndexMap<String, PropValue>;
 
 /// One property value.

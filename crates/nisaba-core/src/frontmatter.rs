@@ -111,8 +111,8 @@ pub fn parse(markdown: &str) -> Parsed {
 
 /// Write properties and body as a Markdown file.
 ///
-/// The output is deterministic: `id` first, then the other keys sorted by
-/// byte order, block-style lists, strings quoted only when needed, LF line
+/// The output is deterministic: `id` first, then the other keys in the order
+/// `props` has them, block-style lists, strings quoted only when needed, LF line
 /// endings. With no properties there is no frontmatter block, except in one
 /// case: if the body itself starts with valid frontmatter, an empty
 /// `---\n---\n` block is written first so the body survives the round trip.
@@ -125,13 +125,10 @@ pub fn project(props: &Props, body: &str) -> String {
         }
         return body.to_string();
     }
-    let mut keys: Vec<&String> = props.keys().collect();
-    keys.sort_by(|a, b| match (a.as_str(), b.as_str()) {
-        ("id", "id") => std::cmp::Ordering::Equal,
-        ("id", _) => std::cmp::Ordering::Less,
-        (_, "id") => std::cmp::Ordering::Greater,
-        _ => a.cmp(b),
-    });
+    let keys = props
+        .keys()
+        .filter(|k| k.as_str() == "id")
+        .chain(props.keys().filter(|k| k.as_str() != "id"));
     let entries: Vec<(String, Node)> = keys
         .into_iter()
         .map(|k| (k.clone(), Node::from_prop(&props[k])))
@@ -726,7 +723,7 @@ mod tests {
         );
         assert_eq!(
             project(&p.props, ""),
-            "---\nnested:\n  - - a\n    - b\n  - []\nnums:\n  - 1\n  - 2.5\ntags:\n  - ai\n  - tooling\n---\n"
+            "---\ntags:\n  - ai\n  - tooling\nnums:\n  - 1\n  - 2.5\nnested:\n  - - a\n    - b\n  - []\n---\n"
         );
     }
 
@@ -747,7 +744,7 @@ mod tests {
         let out = project(&p.props, &p.body);
         assert_eq!(
             out,
-            "---\nid: x\nauthor:\n  name: Ana\n  links:\n    - \"[[Ana]]\"\n    - b\nempty: {}\nitems:\n  - a: 1\n    b: {}\n  - plain\n---\n"
+            "---\nid: x\nauthor:\n  name: Ana\n  links:\n    - \"[[Ana]]\"\n    - b\nitems:\n  - a: 1\n    b: {}\n  - plain\nempty: {}\n---\n"
         );
         let again = parse(&out);
         assert_eq!(again.props, p.props);
@@ -829,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn project_orders_id_first_then_sorted() {
+    fn project_puts_id_first_and_keeps_the_rest_in_order() {
         let p = props(&[
             ("zeta", s("z")),
             ("Alpha", s("a")),
@@ -838,7 +835,7 @@ mod tests {
         ]);
         assert_eq!(
             project(&p, "Body\n"),
-            "---\nid: \"01\"\nAlpha: a\nbeta: b\nzeta: z\n---\nBody\n"
+            "---\nid: \"01\"\nzeta: z\nAlpha: a\nbeta: b\n---\nBody\n"
         );
     }
 

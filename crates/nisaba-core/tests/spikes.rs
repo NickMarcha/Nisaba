@@ -24,16 +24,17 @@ Notion died during filming today.
 - notion logo on fire
 ";
 
-/// The same note as the spike's `projectMd` wrote it (checked against the
-/// `yaml` npm package): id first, keys sorted, flow list turned into a block list.
+/// The same note as written back: keys in file order (`id` first), the flow
+/// list turned into a block list. The spike's `projectMd` sorted the keys;
+/// Nisaba keeps the file's order since December 2026.
 const PROJECTED: &str = "---
 id: 01JTOPIC0001
-owner: \"[[Theo]]\"
+type: topic
 status: to stream
+owner: \"[[Theo]]\"
 tags:
   - ai
   - tooling
-type: topic
 ---
 # Why I still use Notion
 
@@ -154,7 +155,7 @@ fn bridge_adds_id_to_new_file() {
     let out = project(&p.props, &p.body);
     assert_eq!(
         out,
-        format!("---\nid: mt3k9c0a1b2c3d4e\ntags:\n  - work\ntype: note\n---\n{body}")
+        format!("---\nid: mt3k9c0a1b2c3d4e\ntype: note\ntags:\n  - work\n---\n{body}")
     );
     assert_eq!(
         parse(&out).props["id"],

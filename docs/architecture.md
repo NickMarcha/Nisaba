@@ -62,6 +62,7 @@ Each file has one [Loro](https://loro.dev) document with:
 | `body` (text) | Everything after the frontmatter | Character-level merge |
 | `props` (map) | Scalar properties such as `status`, `due`, `owner` | Per key. When two people set the same key, the app picks the later edit by wall-clock time and shows a notice. |
 | `set:<key>` (map per list property) | List properties such as `tags`, `authors`. Each value maps to `{on, pos}`: whether it is in the list, and a position key. | Per value, so two people adding different tags both keep theirs, and a removal on one side and an addition on the other both apply. The list keeps its order. |
+| `keys` (map) | A position key per frontmatter key, so the file keeps its key order. `id` has none. | Per key. Keys without a position come after the others, by name. |
 
 Loro's own rule for concurrent map writes orders them by a logical clock, not by time, so the person with more history wins. The app stores a timestamp with each property value and resolves by time instead.
 
@@ -75,9 +76,11 @@ Documents written before lists kept their order hold `true` or `false` per value
 
 ### Writing the file
 
-The file is a deterministic projection of the document. `id` comes first, the other keys follow in sorted order, YAML is written in one normalised style, and line endings are LF. Lists are written in their order in the document, which is the order the file had when it was read: `authors: [Smith, Adams]` stays `Smith, Adams`. YAML comments in frontmatter do not survive. Re-reading a file the app wrote produces no edits, which the spike confirmed.
+The file is a deterministic projection of the document. `id` comes first, the other keys follow in the order the file had (`keys` positions, the same scheme as list order; `sort_keys` and `plan_keys` in the core), YAML is written in one normalised style, and line endings are LF. Lists are written in their order in the document, which is the order the file had when it was read: `authors: [Smith, Adams]` stays `Smith, Adams`. YAML comments in frontmatter do not survive. Re-reading a file the app wrote produces no edits, which the spike confirmed.
 
-An edit to a file from another program that changes the order of a list moves the values that changed place. Values added in the file get positions between their neighbours in the file.
+Documents written before keys kept their order have no `keys` map, so their keys read sorted, as those files were written, and nothing changes until a file is edited in another order. A key added by a client that gives it no position goes last.
+
+An edit to a file from another program that changes the order of a list moves the values that changed place. Moving a key works the same way. Values added in the file get positions between their neighbours in the file.
 
 Property values use formats that Obsidian's Properties panel also reads: quoted `"[[links]]"`, YAML lists, ISO dates. The vault stays useful when opened in Obsidian or any other Markdown editor.
 
