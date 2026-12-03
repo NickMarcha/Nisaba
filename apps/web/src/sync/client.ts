@@ -67,7 +67,7 @@ export class SyncClient {
   /** Why the server refused us, for `failed` and `unauthorized`. */
   statusDetail = '';
   lastSeq = 0;
-  stats = { msgsIn: 0, msgsOut: 0, bytesIn: 0, bytesOut: 0, handshakes: 0 };
+  stats = { msgsIn: 0, msgsOut: 0, bytesIn: 0, bytesOut: 0, handshakes: 0, inByType: {} as Record<string, number> };
 
   private opts: ClientOptions;
   private storage: Storage;
@@ -572,6 +572,8 @@ export class SyncClient {
   // ---------- messages ----------
 
   private handle(h: Header, blobs: Uint8Array[]) {
+    const t = String(h.t);
+    this.stats.inByType[t] = (this.stats.inByType[t] ?? 0) + 1;
     switch (h.t) {
       case 'sync':
         return this.onSync(h as Header & { seq: number; docs: string[]; need: string[] }, blobs);

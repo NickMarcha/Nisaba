@@ -238,9 +238,15 @@ try {
     const created = await waitFor(() => readIfExists(fileAt('model/made here.md'))?.includes('kind: test'), 5000);
     const madeText = readIfExists(fileAt('model/made here.md')) ?? '';
     check('M6', 'A note created through the data layer is written to the vault', created !== false && madeText === `---\nid: ${made.id}\nkind: test\n---\nhello from node\n`, JSON.stringify(madeText));
-    const before = client.stats.msgsIn;
+    // Count doc updates only: a late ack for the edit above is not an echo.
+    await sleep(200);
+    const before = { ...client.stats.inByType };
     await sleep(500);
-    check('M7', 'No echo: the server sends nothing back for a file it wrote itself', client.stats.msgsIn === before, `${client.stats.msgsIn - before} messages`);
+    const arrived = Object.entries(client.stats.inByType)
+      .map(([t, n]) => [t, n - (before[t] ?? 0)] as const)
+      .filter(([, n]) => n > 0);
+    const updates = arrived.find(([t]) => t === 'update')?.[1] ?? 0;
+    check('M7', 'No echo: the server sends no doc update back for a file it wrote itself', updates === 0, JSON.stringify(Object.fromEntries(arrived)));
     await client.close();
   }
 
