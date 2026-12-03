@@ -1,6 +1,6 @@
 [package]
 name = "nisaba-desktop"
-version = "0.1.2"
+version = "0.2.0"
 description = "Nisaba desktop app: the web client in a window, with the sync server running locally on the vault folder"
 authors = ["Nisaba"]
 license = "AGPL-3.0-only"
