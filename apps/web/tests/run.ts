@@ -19,16 +19,19 @@
 //   T  one writing tab per browser
 //   S  settings: vault status, held-back mass deletes restored and confirmed from the UI
 //   P  2,000-row table: first sync, index build, render time
+//   N  merge notices: a property and a line both sides changed offline, dismiss, use one side's version
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import type { Browser, BrowserContext, Page } from 'playwright-core';
+import type { LoroDoc } from 'loro-crdt';
 import { SyncClient } from '../src/sync/client.ts';
 import { MemoryStorage } from '../src/sync/store.ts';
 import { Vault } from '../src/sync/vault.ts';
 import { keyOrder, readProps, type Props } from '../src/sync/docmodel.ts';
 import { readPeers } from '../src/sync/manifest.ts';
+import { readNotices } from '../src/sync/notices.ts';
 import { planList, type ListEntry } from '../src/sync/order.ts';
 import {
   DESKTOP_CRATE,
@@ -381,8 +384,71 @@ try {
     await client.close();
   }
 
+  // ---------- N. merge notices after a reconnect ----------
+  let noticeNote: string | null = null;
+  if (want('N')) {
+    const ana = await nodeClient('Ana');
+    const bo = await nodeClient('Bo');
+    const made = ana.vault.create('notices/merge.md', 'Line one.\nLine two.\nLine three.\nLine four.\n', { status: 'open', tags: ['a'] });
+    noticeNote = made.id;
+    const da = await ana.client.getDoc(made.id);
+    const db = await bo.client.getDoc(made.id);
+    await waitFor(() => db.getText('body').length > 0 && readProps(db).status === 'open', 5000);
+    const replaceLine = (doc: LoroDoc, from: string, to: string) => {
+      const t = doc.getText('body');
+      const i = t.toString().indexOf(from);
+      if (i < 0) throw new Error(`no ${from}`);
+      t.delete(i, from.length);
+      t.insert(i, to);
+      doc.commit();
+    };
+    ana.client.disconnect();
+    await waitFor(() => ana.client.status === 'offline', 5000);
+    ana.vault.setProp(da, 'status', 'done');
+    ana.vault.setProp(da, 'tags', ['a', 'x']);
+    replaceLine(da, 'Line two.', 'Line two from Ana.');
+    bo.vault.setProp(db, 'status', 'blocked');
+    bo.vault.setProp(db, 'tags', ['a', 'y']);
+    replaceLine(db, 'Line two.', 'Line two from Bo.');
+    replaceLine(db, 'Line four.', 'Line four from Bo.');
+    const boBody = db.getText('body').toString();
+    await waitFor(() => readIfExists(fileAt('notices/merge.md'))?.includes('from Bo') && bo.client.pending === 0, 5000);
+    ana.client.connect();
+    const both = await waitFor(() => readNotices(da).length === 2 && readNotices(db).length === 2, 10_000);
+    const ns = readNotices(da);
+    const prop = ns.find((n) => n.kind === 'property');
+    const lines = ns.find((n) => n.kind === 'lines');
+    check(
+      'N1',
+      'Reconnect after both sides set one property: a notice with both values, seen by both clients; tags added on both sides give none',
+      both !== false && ns.length === 2 && prop?.kind === 'property' && prop.key === 'status' && prop.mineValue === 'done' && prop.theirsValue === 'blocked',
+      JSON.stringify(ns.map((n) => ({ ...n, mine: undefined, theirs: undefined }))),
+    );
+    const names = (peers: string[]) => peers.map((p) => readPeers(bo.client.manifest)[p]?.name).join();
+    check(
+      'N2',
+      'Both sides edited the same line: one lines notice naming that line and who made each side',
+      lines?.kind === 'lines' && lines.excerpt === 'Line two.' && lines.count >= 1 && names(lines.mineBy) === 'Ana' && names(lines.theirsBy) === 'Bo',
+      JSON.stringify(lines && { excerpt: (lines as any).excerpt, count: (lines as any).count, mineBy: names(lines.mineBy), theirsBy: names(lines.theirsBy) }),
+    );
+    const file = readIfExists(fileAt('notices/merge.md')) ?? '';
+    check('N3', 'Notices are not written to the file', !file.includes('notices') && !file.includes('mineBy'), JSON.stringify(file));
+    bo.vault.dismissNotice(db, prop!.id);
+    const gone = await waitFor(() => readNotices(da).length === 1, 5000);
+    ana.vault.restoreVersion(da, lines!.theirs, 'test');
+    const restored = await waitFor(() => readIfExists(fileAt('notices/merge.md'))?.includes('Line two from Bo.') && db.getText('body').toString() === boBody, 5000);
+    check(
+      'N4',
+      'Dismissing on one client removes the notice on the other; using the other side’s version restores its text for everyone',
+      gone !== false && restored !== false && da.getText('body').toString() === boBody && readNotices(da).length === 1,
+      JSON.stringify({ ana: da.getText('body').toString(), bo: db.getText('body').toString(), notices: readNotices(da).length }),
+    );
+    await ana.client.close();
+    await bo.client.close();
+  }
+
   // ---------- browser ----------
-  const needBrowser = ['A', 'B', 'C', 'V', 'D', 'I', 'W', 'T', 'S', 'P'].some(want);
+  const needBrowser = ['A', 'B', 'C', 'V', 'D', 'I', 'W', 'T', 'S', 'P', 'N'].some(want);
   if (needBrowser) {
     browser = await launchBrowser();
     const newContext = async (name: string, token = server.token) => {
@@ -618,6 +684,13 @@ try {
       await p.fill('[data-testid=search]', '');
       await p.click(`[data-testid=note-list] [data-id="${id}"]`);
       await p.waitForFunction((id) => (window as any).__nisabaEditor?.id === id, id, { timeout: 10_000 });
+    }
+    if (want('N') && noticeNote) {
+      await openNote(p1, noticeNote);
+      const shown = await waitFor(async () => (await p1.locator('[data-testid=notice][data-kind=lines]').count()) === 1, 10_000);
+      await p1.click('[data-testid=notice][data-kind=lines] button:has-text("Show changes")');
+      const diff = await waitFor(async () => ((await p1.locator('[data-testid=diff]').textContent()) ?? '').includes('Line two from Ana.'), 5000);
+      check('N5', 'The notice shows above the note, and Show changes compares the two versions', shown !== false && diff !== false, `${ms(shown)}, ${ms(diff)}`);
     }
     if (want('I')) {
       await Promise.all([indexReady(p1), indexReady(p2)]);

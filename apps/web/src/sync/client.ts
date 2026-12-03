@@ -116,7 +116,7 @@ export class SyncClient {
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private flushing: Promise<void> = Promise.resolve();
   private ephemerals = new Map<string, EphemeralStore>();
-  private listeners = { status: new Set<Listener>(), pending: new Set<Listener>(), remote: new Set<(id: string) => void>(), local: new Set<(id: string) => void>(), replaced: new Set<(from: string, to: string) => void>() };
+  private listeners = { status: new Set<Listener>(), pending: new Set<Listener>(), remote: new Set<(id: string) => void>(), local: new Set<(id: string) => void>(), replaced: new Set<(from: string, to: string) => void>(), merged: new Set<(id: string, mine: VersionVector, theirs: VersionVector) => void>() };
   private closed = false;
 
   constructor(opts: ClientOptions) {
@@ -148,6 +148,14 @@ export class SyncClient {
   onRemote(fn: (id: string) => void) {
     this.listeners.remote.add(fn);
     return () => this.listeners.remote.delete(fn);
+  }
+  /**
+   * A reconnect merged changes this client made offline (`mine`, its version
+   * at the handshake) with changes the server had (`theirs`).
+   */
+  onMerged(fn: (id: string, mine: VersionVector, theirs: VersionVector) => void) {
+    this.listeners.merged.add(fn);
+    return () => this.listeners.merged.delete(fn);
   }
   /** A doc was changed here (typing, properties, create). */
   onLocalChange(fn: (id: string) => void) {
@@ -644,6 +652,7 @@ export class SyncClient {
     // Everything up to sync.seq is now here; a seq lower than ours means the server was reset.
     this.lastSeq = h.seq;
     const need = new Set(h.need);
+    const merged: [string, VersionVector, VersionVector][] = [];
     if (!this.readOnly) {
       const ids: string[] = [];
       const out: Uint8Array[] = [];
@@ -651,7 +660,10 @@ export class SyncClient {
         const doc = this.docs.get(id);
         if (!doc) return;
         ids.push(id);
-        out.push(doc.export({ mode: 'update', from: VersionVector.decode(blobs[h.docs.length + j]) }));
+        const theirs = VersionVector.decode(blobs[h.docs.length + j]);
+        out.push(doc.export({ mode: 'update', from: theirs }));
+        const mine = hello.base.get(id);
+        if (mine && h.docs.includes(id)) merged.push([id, mine, theirs]);
         this.pushGens.set(id, this.gen.get(id) ?? 0);
       });
       if (ids.length) this.send({ t: 'push', ids }, out);
@@ -677,6 +689,7 @@ export class SyncClient {
     // Presence is not stored, so tell the others again where our cursors are.
     if (!this.readOnly) for (const [id, e] of this.ephemerals) this.send({ t: 'eph', id }, [e.encodeAll()]);
     for (const id of new Set(h.docs)) for (const fn of this.listeners.remote) fn(id);
+    for (const [id, mine, theirs] of merged) for (const fn of this.listeners.merged) fn(id, mine, theirs);
   }
 
   private onPushed(h: { acks: { id: string; seq: number | null; copy?: string; error?: string }[] }) {

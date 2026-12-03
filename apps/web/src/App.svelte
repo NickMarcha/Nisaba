@@ -5,6 +5,7 @@
   import NoteList from './components/NoteList.svelte';
   import NoteEditor from './components/NoteEditor.svelte';
   import PropertiesPanel from './components/PropertiesPanel.svelte';
+  import NoticeBar from './components/NoticeBar.svelte';
   import LinksPanel from './components/LinksPanel.svelte';
   import SearchResults from './components/SearchResults.svelte';
   import SettingsPane from './components/SettingsPane.svelte';
@@ -345,6 +346,7 @@
         </div>
       </div>
       {#key docId}
+        <NoticeBar {doc} id={docId} {vault} {live} {readOnly} />
         <PropertiesPanel {doc} {vault} {readOnly} {live} />
         <NoteEditor {doc} id={docId} {client} {readOnly} {mode} {user} files={paths} />
         <LinksPanel {live} id={docId} onOpen={select} />

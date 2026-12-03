@@ -109,6 +109,13 @@ export interface OpenResult {
   sqlite: string;
 }
 
+/** Lines `start_line..start_line + delete_lines` of the old text (from 0) replaced by `insert`. */
+export interface LineEdit {
+  start_line: number;
+  delete_lines: number;
+  insert: string[];
+}
+
 export interface Requests {
   open: [{ name: string; persist: boolean }, OpenResult];
   apply: [{ upserts: Upsert[]; deletes: string[]; renames: { id: string; path: string }[] }, { ms: number }];
@@ -124,6 +131,7 @@ export interface Requests {
   ofType: [{ type: string }, { id: string; path: string; name: string; title: string | null }[]];
   parseFilter: [{ text: string }, Filter];
   viewProps: [{ view: View }, { props: Props; remove: string[] }];
+  lineDiff: [{ old: string; new: string }, LineEdit[]];
   close: [null, null];
 }
 

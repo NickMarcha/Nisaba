@@ -1,16 +1,59 @@
 // What the UI needs from a workspace: the file list from the manifest, and
 // open, create, rename, delete and properties. Every change is a Loro edit
 // that the sync client sends like any other; there is no REST write.
-import type { LoroDoc } from 'loro-crdt';
+import type { Frontiers, LoroDoc } from 'loro-crdt';
 import type { SyncClient } from './client.ts';
 import { NON_EDITOR_ORIGIN, deleteProp, initDoc, orderKeys, setProp, type PropValue } from './docmodel.ts';
-import { addFile, deleteFile, freePath, liveFiles, newId, normalisePath, renameFile, type FileEntry } from './manifest.ts';
+import { addFile, deleteFile, entryOf, freePath, liveFiles, newId, normalisePath, renameFile, type FileEntry } from './manifest.ts';
+import { NOTICES, addNotices, dismissNotice, findNotices } from './notices.ts';
+import { MANIFEST_ID } from './protocol.ts';
 
 export class Vault {
   readonly client: SyncClient;
 
   constructor(client: SyncClient) {
     this.client = client;
+    // After a reconnect, record what both sides changed, for everyone to see.
+    if (!client.readOnly) {
+      client.onMerged((id, mine, theirs) => {
+        if (id === MANIFEST_ID) return;
+        const doc = client.docs.get(id);
+        if (!doc) return;
+        try {
+          addNotices(doc, findNotices(doc, mine, theirs));
+        } catch (e) {
+          console.warn('merge notices failed', id, e);
+        }
+      });
+    }
+  }
+
+  /** Remove a merge notice, for everyone. */
+  dismissNotice(doc: LoroDoc, noticeId: string): void {
+    this.writable();
+    dismissNotice(doc, noticeId);
+    doc.commit({ origin: NON_EDITOR_ORIGIN + 'notice', message: 'dismiss notice' });
+  }
+
+  /**
+   * Make the note's text and properties what they were at `version`, as a new
+   * edit. Later changes stay in history.
+   */
+  restoreVersion(doc: LoroDoc, version: Frontiers, message = 'restore version'): void {
+    this.writable();
+    const skip = `cid:root-${NOTICES}:`;
+    const diff = doc.diff(doc.frontiers(), version, false).filter(([cid]) => !cid.startsWith(skip));
+    doc.applyDiff(diff);
+    doc.commit({ origin: NON_EDITOR_ORIGIN + 'restore', message });
+  }
+
+  /** Remove a note the server set on a file's manifest entry, such as `restoredAfterDelete`. */
+  dismissFileNotice(id: string, field: 'restoredAfterDelete' | 'collision'): void {
+    this.writable();
+    const e = entryOf(this.manifest, id);
+    if (!e || e.get(field) === undefined) return;
+    e.delete(field);
+    this.manifest.commit({ origin: NON_EDITOR_ORIGIN + 'notice', message: `dismiss ${field}` });
   }
 
   get manifest(): LoroDoc {

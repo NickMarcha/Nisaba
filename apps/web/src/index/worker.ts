@@ -11,7 +11,7 @@
 import sqlite3InitModule, { type BindableValue, type Database, type PreparedStatement, type SAHPoolUtil, type Sqlite3Static } from '@sqlite.org/sqlite-wasm';
 import initCore, * as core from '../generated/nisaba-core/nisaba_core.js';
 import type { PropValue, Props } from '../sync/docmodel.ts';
-import type { ChangedEvent, Filter, Method, OpenResult, Request, Requests, Row, Schema, Upsert, View } from './types.ts';
+import type { ChangedEvent, Filter, LineEdit, Method, OpenResult, Request, Requests, Row, Schema, Upsert, View } from './types.ts';
 
 /** Bump when what this worker stores changes; core's SCHEMA_VERSION covers the core tables. */
 const APP_VERSION = 1;
@@ -328,6 +328,7 @@ const handlers: { [M in Method]: (arg: Requests[M][0]) => Requests[M][1] | Promi
     ) as Requests['ofType'][1],
   parseFilter: ({ text }) => core.parseFilter(text) as Filter,
   viewProps: ({ view }) => ({ props: core.viewProps(view) as Props, remove: core.oldViewKeys() as string[] }),
+  lineDiff: ({ old, new: next }) => core.lineDiff(old, next) as LineEdit[],
   close: () => {
     clearStatements();
     db?.close();

@@ -213,12 +213,16 @@ Both the desktop app and the browser work fully offline, for days if needed. The
 |---|---|
 | Edits to different paragraphs or different properties | Merge, no notice |
 | Two people add different tags or relations | Both kept, no notice |
-| Two people set the same property differently | Later edit wins. The field and the card show a notice with the other value one click away. |
-| Both sides edited the same section | Merge, then a one-line notice at the top of the file with "Show changes" and "Undo merge" |
+| Two people set the same property differently | One value wins (for now Loro's rule; by wall-clock time is planned). A notice above the note names both values, with the other one click away. |
+| Both sides edited the same lines | Merge, then a one-line notice at the top of the note with "Show changes" and "Use …'s version" for each side |
 | A file was deleted on one side and edited on the other | The file comes back, with a notice |
 | A rename on one side, a rename on the other | Later rename wins, recorded in history |
 
 The app records the document version before each reconnect merge, which makes "Undo merge" one action. A sidebar marker and a "changes since you were last here" view show what others did, coloured by author.
+
+How the notices work: the client that reconnects knows its version from before the handshake, and the server sends its own version for each doc it needs changes for. Their common history is the base (for each peer, the lower count). The client compares the properties at the base, at its version and at the server's, and the body lines each side's changes touched (from Loro's diff, so the check does not guess). A property both sides set to different values, or a line both sides changed, gives a notice. Lists are left out, since they merge value by value. The notice goes in the doc's `notices` map, which the file never shows, so every device sees it and dismissing it removes it for everyone. It keeps both versions, so the note can show the changes between them or be set back to either side's version as a new edit. Edits made while both people are online get no notice; they see each other type.
+
+Who made a change comes from the manifest's `peers` map: each app session uses one Loro peer id for all docs and records the person's name, the client and the device there. Changes the vault bridge made carry the commit message `external edit` or `seed` and are shown as changes on disk.
 
 No product we looked at flags two people setting the same field. Notion, Linear and Figma all let the later write win without saying so.
 
