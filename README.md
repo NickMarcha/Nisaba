@@ -40,6 +40,9 @@ Rebuilt in December 2026; see [Architecture](docs/architecture.md) and [Roadmap]
 - Search over file names, titles and bodies, and a backlinks and links panel under each note. Both run on an index in the browser: SQLite (WebAssembly) in a worker, stored in the origin private file system, built from the notes the browser already holds. It works offline and updates as notes change, here, in other browsers or on disk.
 - Table, kanban and calendar views. A view is a file in `.nisaba/views/` with filters, sort, visible properties, and the property to group by or the date property. Editing a cell, dragging a kanban card or moving a calendar entry changes the note's frontmatter. Tables only draw the rows on screen, so a 2,000-row table opens in well under a second.
 - Works offline. A service worker caches the app and IndexedDB keeps the notes. Edits made offline are sent on reconnect, and a reload while offline keeps them.
+- Merges without asking. When two people changed the same property or the same lines while apart, a notice above the note shows both versions, with a button to use either one.
+- A Changes tab lists the notes others changed since you were last here, with who changed them.
+- History for each note: sessions by person and device, a comparison of any two versions, restoring one property, one block of lines or the whole note, and named versions.
 - One tab per browser edits. Other tabs for the same server are read-only, show changes as they arrive, and can take over with "Edit in this tab".
 
 ## Core Principles

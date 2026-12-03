@@ -7,6 +7,7 @@
   import PropertiesPanel from './components/PropertiesPanel.svelte';
   import NoticeBar from './components/NoticeBar.svelte';
   import ChangesList from './components/ChangesList.svelte';
+  import HistoryPane from './components/HistoryPane.svelte';
   import { RecentChanges, type Unseen } from './sync/recent.svelte.ts';
   import LinksPanel from './components/LinksPanel.svelte';
   import SearchResults from './components/SearchResults.svelte';
@@ -35,6 +36,7 @@
   const recent = new RecentChanges(client, storeName(server), getName);
   /** The changes entry the open note was opened from, to show what changed. */
   let arrived = $state<Unseen | null>(null);
+  let historyOpen = $state(false);
   const readOnly = client.readOnly;
   const MODE_KEY = 'nisaba-web-editor-mode';
 
@@ -71,6 +73,7 @@
 
   function select(id: string | null) {
     if (id !== arrived?.id) arrived = null;
+    if (id !== selectedId) historyOpen = false;
     selectedId = id;
     seenListed = false;
     section = 'notes';
@@ -368,15 +371,20 @@
         <span class="path" data-testid="note-path">{selectedPath ?? 'Not in the file list yet'}</span>
         <div class="modes" role="group" aria-label="View">
           {#each [['edit', 'Edit'], ['source', 'Source'], ['split', 'Split'], ['read', 'Read']] as [m, label] (m)}
-            <button class:active={mode === m} aria-pressed={mode === m} onclick={() => (mode = m as Mode)}>{label}</button>
+            <button class:active={mode === m && !historyOpen} aria-pressed={mode === m && !historyOpen} onclick={() => { mode = m as Mode; historyOpen = false; }}>{label}</button>
           {/each}
+          <button class:active={historyOpen} aria-pressed={historyOpen} onclick={() => (historyOpen = !historyOpen)} data-testid="open-history">History</button>
         </div>
       </div>
       {#key docId}
-        <NoticeBar {doc} id={docId} {vault} {live} {readOnly} arrived={arrived?.id === docId ? arrived : null} onHideArrived={() => (arrived = null)} />
-        <PropertiesPanel {doc} {vault} {readOnly} {live} />
-        <NoteEditor {doc} id={docId} {client} {readOnly} {mode} {user} files={paths} />
-        <LinksPanel {live} id={docId} onOpen={select} />
+        {#if historyOpen}
+          <HistoryPane {doc} {vault} {live} {readOnly} onClose={() => (historyOpen = false)} />
+        {:else}
+          <NoticeBar {doc} id={docId} {vault} {live} {readOnly} arrived={arrived?.id === docId ? arrived : null} onHideArrived={() => (arrived = null)} />
+          <PropertiesPanel {doc} {vault} {readOnly} {live} />
+          <NoteEditor {doc} id={docId} {client} {readOnly} {mode} {user} files={paths} />
+          <LinksPanel {live} id={docId} onOpen={select} />
+        {/if}
       {/key}
     {:else}
       <Placeholder message={files.length ? 'Select a note or create one' : readOnly ? 'No notes yet' : 'No notes yet. Create one with New note.'} />

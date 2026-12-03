@@ -7,6 +7,7 @@ import { NON_EDITOR_ORIGIN, deleteProp, initDoc, orderKeys, setProp, type PropVa
 import { addFile, deleteFile, entryOf, freePath, liveFiles, newId, normalisePath, renameFile, type FileEntry } from './manifest.ts';
 import { NOTICES, addNotices, dismissNotice, findNotices } from './notices.ts';
 import { MANIFEST_ID } from './protocol.ts';
+import { VERSIONS, nameVersion, replaceLines, type Block } from './history.ts';
 
 export class Vault {
   readonly client: SyncClient;
@@ -41,10 +42,25 @@ export class Vault {
    */
   restoreVersion(doc: LoroDoc, version: Frontiers, message = 'restore version'): void {
     this.writable();
-    const skip = `cid:root-${NOTICES}:`;
-    const diff = doc.diff(doc.frontiers(), version, false).filter(([cid]) => !cid.startsWith(skip));
+    // Notices and version names are about the history, not the note.
+    const skip = [`cid:root-${NOTICES}:`, `cid:root-${VERSIONS}:`];
+    const diff = doc.diff(doc.frontiers(), version, false).filter(([cid]) => !skip.some((p) => cid.startsWith(p)));
     doc.applyDiff(diff);
     doc.commit({ origin: NON_EDITOR_ORIGIN + 'restore', message });
+  }
+
+  /** Put old lines back in place of a block of the current text, as a new edit. */
+  restoreLines(doc: LoroDoc, block: Block): void {
+    this.writable();
+    replaceLines(doc, block.newStart, block.newCount, block.oldLines);
+    doc.commit({ origin: NON_EDITOR_ORIGIN + 'restore', message: 'restore lines' });
+  }
+
+  /** Give a version of the note a name, kept in its history. */
+  nameVersion(doc: LoroDoc, name: string, version: Frontiers): void {
+    this.writable();
+    if (!name.trim()) throw new Error('Give the version a name.');
+    nameVersion(doc, name.trim(), version);
   }
 
   /** Remove a note the server set on a file's manifest entry, such as `restoredAfterDelete`. */

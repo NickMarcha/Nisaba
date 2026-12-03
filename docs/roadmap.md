@@ -74,7 +74,7 @@ First run on CachyOS (KDE Plasma Wayland, NVIDIA 580, WebKitGTK 2.54), fixed aft
 - local AppImage builds on Arch need `NO_STRIP=true` (linuxdeploy's `strip` is too old); documented.
 
 Follow-ups:
-- re-test on CachyOS after the fixes above: AppImage window, drop-downs and date inputs, title at launch, taskbar icon for the deb and AppImage
+- ~~re-test on CachyOS after the fixes above~~ done: the AppImage window, drop-downs, date inputs, checkboxes, title at launch and app id all pass. The taskbar icon of an installed deb or rpm was not checked (no system install on the test machine)
 - the index on Linux: WebKitGTK has no OPFS, so the desktop index is rebuilt in memory at every launch. Fix: on desktop, keep the index file in the app data folder (`vaults/<key>/`), with the SQLite database opened by the app or the local server instead of the webview, and the worker querying it there
 - still to try on CachyOS: Web Locks, `tauri://localhost` reaching `ws://127.0.0.1`, the folder dialog, a USB stick unplugged while open
 - macOS: compiles in principle; not built or tested
@@ -88,9 +88,20 @@ Follow-ups:
 
 ## Phase 4: merge notices and history
 
-1. Notices for same-property conflicts, overlapping edits and files restored after delete.
-2. Changes since you were last here.
-3. History view: group by author and session, compare any two versions, restore a section or a property, named versions.
+1. ~~Notices for same-property conflicts, overlapping edits and files restored after delete.~~ Done: after a reconnect the client compares its version from before the handshake with the server's and stores a notice in the doc's `notices` map for a property both sides set to different values or lines both sides changed. The notice shows above the note with both values, the changes between the two versions, and a button to use either side's version; dismissing it removes it for everyone. Notes brought back after a delete and notes renamed to avoid a clash show a notice from their manifest entry. Who made a change comes from the manifest's new `peers` map: one Loro peer id per app session, with the person's name, client and device. Notice text is in [Architecture](architecture.md#offline-and-reconnect).
+2. ~~Changes since you were last here.~~ Done: per device, a marker in the note list and a Changes tab with who changed which note and when, and the changes since the first of them when a note is opened from there.
+3. ~~History view: group by author and session, compare any two versions, restore a section or a property, named versions.~~ Done: a History button next to the editor modes. Sessions are one peer id with no gap over ten minutes. Any two versions (sessions, named versions, now) can be compared; against the current version each property and each changed block of lines has a restore button, and the whole note can be restored. Restores are new edits. Named versions are stored in the doc's `versions` map.
+
+Tests: browser checks M16 (authors), N1–N5 (notices), R1–R3 (changes since last here) and H1–H3 (history) in `npm run test:web`, 73 in all.
+
+Follow-ups:
+- a property set on both sides keeps Loro's winner (the peer with more history), not the later edit by wall-clock time
+- the kanban card and the table cell do not show the notice yet, only the note
+- edits made while both people are online get no notice, by design; two people setting the same property at the same moment online are not flagged
+- "Use …'s version" sets the whole note to that version, which also drops the other side's edits elsewhere in the note; history keeps them. Restoring a single block is in the history view
+- "changes since you were last here" is per device and uses timestamps from the device that made the change, so a clock far behind can hide a change. Changes from your own name on other devices count as yours
+- history shows one note at a time; renames and deletes are in the manifest's history, which has no view yet
+- the vault bridge's changes have random peer ids and are named "a change on disk" from their commit message; the desktop could register them with the device name
 
 ## Phase 5: agents
 

@@ -19,6 +19,7 @@
 //   T  one writing tab per browser
 //   S  settings: vault status, held-back mass deletes restored and confirmed from the UI
 //   P  2,000-row table: first sync, index build, render time
+//   H  history: sessions by author, restore a property and lines, named versions
 //   R  changes since you were last here: marker, Changes tab, after a reload
 //   N  merge notices: a property and a line both sides changed offline, dismiss, use one side's version
 import fs from 'node:fs';
@@ -449,7 +450,7 @@ try {
   }
 
   // ---------- browser ----------
-  const needBrowser = ['A', 'B', 'C', 'V', 'D', 'I', 'W', 'T', 'S', 'P', 'N', 'R'].some(want);
+  const needBrowser = ['A', 'B', 'C', 'V', 'D', 'I', 'W', 'T', 'S', 'P', 'N', 'R', 'H'].some(want);
   if (needBrowser) {
     browser = await launchBrowser();
     const newContext = async (name: string, token = server.token) => {
@@ -1042,6 +1043,51 @@ try {
       const w = await p1.evaluate(() => (window as any).__nisaba.session.indexer.stats);
       check('P3', `The open writer tab indexed the ${N} files that arrived from disk`, writerIndexed !== false, `${ms(writerIndexed)}; ${w.indexed} docs in ${w.applies} writes, ${(w.workerMs / 1000).toFixed(1)} s in the worker`);
       await ctx3.close();
+    }
+
+    // ---------- H. history ----------
+    if (want('H')) {
+      const first = await nodeClient('Bo');
+      const made = first.vault.create('history/h.md', 'one\ntwo\nthree\n', { status: 'draft' });
+      await waitFor(() => readIfExists(fileAt('history/h.md'))?.includes('two'), 5000);
+      await first.client.close();
+      // A second session of Bo's: its own group in the history.
+      const second = await nodeClient('Bo');
+      const d = await second.client.getDoc(made.id);
+      await waitFor(() => d.getText('body').length > 0, 5000);
+      second.vault.setProp(d, 'status', 'final');
+      const t = d.getText('body');
+      const i = t.toString().indexOf('two');
+      t.delete(i, 3);
+      t.insert(i, 'two changed');
+      d.commit();
+      await waitFor(() => readIfExists(fileAt('history/h.md'))?.includes('two changed'), 5000);
+
+      await waitFor(async () => (await p1.locator(`[data-testid=note-list] [data-id="${made.id}"]`).count()) === 1, 10_000);
+      await openNote(p1, made.id);
+      await p1.click('[data-testid=open-history]');
+      const groupsShown = await waitFor(async () => (await p1.locator('[data-testid=history-group]').count()) >= 2, 5000);
+      const firstGroup = ((await p1.locator('[data-testid=history-group]').first().textContent()) ?? '').includes('Bo');
+      const propRow = await waitFor(async () => ((await p1.locator('[data-testid=history-prop][data-key=status]').textContent()) ?? '').includes('final'), 5000);
+      const diff = await waitFor(async () => ((await p1.locator('[data-testid=diff]').textContent()) ?? '').includes('two changed'), 5000);
+      check('H1', 'History lists sessions by author, newest first, and shows the latest session\'s property and text changes', groupsShown !== false && firstGroup && propRow !== false && diff !== false, `groups ${ms(groupsShown)}, first is Bo ${firstGroup}, prop ${ms(propRow)}, diff ${ms(diff)}`);
+
+      await p1.selectOption('[data-testid=history-to]', 'now');
+      await p1.click('[data-testid=history-prop][data-key=status] [data-testid=restore-prop]');
+      await p1.locator('[data-testid=restore-block]').first().click();
+      const restored = await waitFor(() => {
+        const f = readIfExists(fileAt('history/h.md')) ?? '';
+        return f.includes('status: draft') && f.includes('\ntwo\n') && !f.includes('two changed');
+      }, 5000);
+      check('H2', 'Restoring one property and one block of lines from an older version writes them back as a new edit', restored !== false, JSON.stringify(readIfExists(fileAt('history/h.md'))));
+
+      await p1.fill('[data-testid=version-name]', 'First draft');
+      await p1.press('[data-testid=version-name]', 'Enter');
+      const named = await waitFor(async () => (await p1.locator('[data-testid=named-version]').count()) === 1, 5000);
+      const remote = await waitFor(() => JSON.stringify(d.toJSON().versions ?? {}).includes('First draft'), 5000);
+      check('H3', 'A named version shows in the history and reaches other devices', named !== false && remote !== false, `${ms(named)}, ${ms(remote)}`);
+      await p1.click('[data-testid=history-close]');
+      await second.client.close();
     }
 
     // ---------- R. changes since you were last here ----------

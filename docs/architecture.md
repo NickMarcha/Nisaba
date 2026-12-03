@@ -241,6 +241,8 @@ History is the safety net, so it has to be good:
 
 In the spike, opening a note as it was at an earlier version took 16 ms.
 
+The history view reads the note's Loro doc. A session is the changes of one peer id (one app session) with no gap over ten minutes; the person and device come from the manifest's `peers` map. Comparing two versions forks the doc at each and diffs the properties and the body lines (the core's line diff, in the index worker). Restoring a property sets it, restoring a block of lines replaces the current lines with the old ones, and restoring the whole note applies Loro's diff from now to the old version; each is a new edit with a commit message. Named versions are kept in the doc's `versions` map. Notices and version names are left alone by restores.
+
 ## Components
 
 ### Core library (Rust)
