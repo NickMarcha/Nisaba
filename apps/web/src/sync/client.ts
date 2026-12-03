@@ -20,6 +20,7 @@
 import { EphemeralStore, LoroDoc, VersionVector } from 'loro-crdt';
 import { CLOSE, MANIFEST_ID, decode, encode, type Header } from './protocol.ts';
 import type { DocWrite, Storage } from './store.ts';
+import { registerPeer, type PeerInfo } from './manifest.ts';
 
 export type Status =
   | 'offline' // not connected, will retry or waits for the network
@@ -40,6 +41,14 @@ export interface ClientOptions {
   /** Wait this long before writing to storage, to batch keystrokes. */
   flushDelayMs?: number;
   log?: (msg: string, data?: unknown) => void;
+  /** Who edits in this session, recorded in the manifest on the first local change. */
+  author?: () => Omit<PeerInfo, 'since'>;
+}
+
+/** A random Loro peer id, as a decimal string. Loro reserves the largest value. */
+export function newPeerId(): `${number}` {
+  const [n] = crypto.getRandomValues(new BigUint64Array(1));
+  return String(n >> 1n) as `${number}`;
 }
 
 type Listener = () => void;
@@ -63,6 +72,13 @@ function fingerprint(blobs: Uint8Array[]): string {
 export class SyncClient {
   readonly docs = new Map<string, LoroDoc>();
   readonly readOnly: boolean;
+  /**
+   * The Loro peer id of every doc in this session, so one entry in the
+   * manifest's `peers` says who made its changes. A new one each session:
+   * a peer id must never be used by two doc instances at once.
+   */
+  readonly peer = newPeerId();
+  private registered = false;
   status: Status = 'offline';
   /** Why the server refused us, for `failed` and `unauthorized`. */
   statusDetail = '';
@@ -172,6 +188,7 @@ export class SyncClient {
 
   private makeDoc(id: string): LoroDoc {
     const doc = new LoroDoc();
+    doc.setPeerId(this.peer);
     doc.setRecordTimestamp(true);
     doc.subscribeLocalUpdates((bytes) => this.onLocal(id, bytes));
     return doc;
@@ -299,6 +316,21 @@ export class SyncClient {
     if (this.ready) this.sendUpdate(id, bytes, g);
     if (!wasDirty) this.pendingChanged();
     for (const fn of this.listeners.local) fn(id);
+    this.register();
+  }
+
+  /** Record this session in the manifest's `peers`, once, after its first change. */
+  private register() {
+    if (this.registered || !this.opts.author) return;
+    const manifest = this.docs.get(MANIFEST_ID);
+    if (!manifest) return;
+    this.registered = true;
+    const info: PeerInfo = { ...this.opts.author(), since: Date.now() };
+    // Not inside the commit that called us.
+    queueMicrotask(() => {
+      registerPeer(manifest, this.peer, info);
+      manifest.commit({ origin: 'nisaba:peer', message: 'register peer' });
+    });
   }
 
   private sendUpdate(id: string, bytes: Uint8Array, gen: number) {

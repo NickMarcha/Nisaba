@@ -7,7 +7,8 @@ import { Vault } from './sync/vault.ts';
 import { IndexClient } from './index/client.ts';
 import { Indexer } from './index/indexer.ts';
 import type { Role } from './sync/tabs.ts';
-import type { ServerSettings } from './settings.ts';
+import { getName, type ServerSettings } from './settings.ts';
+import { isDesktop } from './desktop.ts';
 
 const log = createLogger('sync');
 
@@ -31,6 +32,15 @@ async function checkToken(server: ServerSettings): Promise<boolean | null> {
   }
 }
 
+/** "Firefox on Windows", from the user agent, for the history. */
+export function deviceLabel(): string {
+  const ua = navigator.userAgent;
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'a browser';
+  const system = /Windows/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /Mac OS X/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : '';
+  if (isDesktop()) return system ? `Nisaba on ${system}` : 'Nisaba';
+  return system ? `${browser} on ${system}` : browser;
+}
+
 /** The IndexedDB database (and Web Lock) for one server and workspace. */
 export const storeName = (server: ServerSettings) => server.store ?? `${server.http}|${server.workspace}`;
 
@@ -44,6 +54,7 @@ export async function openSession(server: ServerSettings, role: Role): Promise<S
     readOnly: role === 'reader',
     checkToken: () => checkToken(server),
     log: (msg, data) => log.warn(msg, data === undefined ? undefined : { data }),
+    author: () => ({ name: getName(), client: isDesktop() ? 'desktop' : 'web', device: deviceLabel() }),
   });
   await client.start();
   const vault = new Vault(client);

@@ -1,6 +1,8 @@
 // The vault manifest (doc `_manifest`): root map `files`, id -> map with
 // `path`, `deleted`, `deletedAtVersion`, and fields the server adds
 // (`restoredAfterDelete`, `collision`, `conflictOf`, `reservedName`).
+// Root map `peers`: Loro peer id -> who edits with it (PeerInfo), so
+// history and notices can name people.
 // See crates/nisaba-server/src/manifest.rs and PROTOCOL.md, "Manifest rules".
 //
 // A client creates an entry map only for files it creates, so that a rename on
@@ -8,6 +10,34 @@
 import { LoroMap, type LoroDoc } from 'loro-crdt';
 
 export const FILES = 'files';
+export const PEERS = 'peers';
+
+/** Who a peer id belongs to. A session of the app uses one peer id for every doc. */
+export interface PeerInfo {
+  /** The name the person set, as shown next to their cursor. */
+  name: string;
+  /** `web` or `desktop`; servers and agents add their own later. */
+  client: string;
+  /** Browser and system, such as "Firefox on Windows". */
+  device?: string;
+  /** When the session first edited, in milliseconds since 1970. */
+  since: number;
+}
+
+/** Record who edits with `peer`. Does not commit. */
+export function registerPeer(manifest: LoroDoc, peer: string, info: PeerInfo): void {
+  manifest.getMap(PEERS).set(peer, info as never);
+}
+
+/** Every registered peer. */
+export function readPeers(manifest: LoroDoc): Record<string, PeerInfo> {
+  const all = manifest.getMap(PEERS).toJSON() as Record<string, unknown>;
+  const out: Record<string, PeerInfo> = {};
+  for (const [peer, v] of Object.entries(all)) {
+    if (v && typeof v === 'object' && typeof (v as PeerInfo).name === 'string') out[peer] = v as PeerInfo;
+  }
+  return out;
+}
 
 export interface FileEntry {
   id: string;

@@ -28,6 +28,7 @@ import { SyncClient } from '../src/sync/client.ts';
 import { MemoryStorage } from '../src/sync/store.ts';
 import { Vault } from '../src/sync/vault.ts';
 import { keyOrder, readProps, type Props } from '../src/sync/docmodel.ts';
+import { readPeers } from '../src/sync/manifest.ts';
 import { planList, type ListEntry } from '../src/sync/order.ts';
 import {
   DESKTOP_CRATE,
@@ -149,8 +150,14 @@ const fileAt = (rel: string) => path.join(VAULT, ...rel.split('/'));
 const idInFile = (rel: string) => readIfExists(fileAt(rel))?.match(/^id: (\S+)$/m)?.[1];
 
 /** A Node sync client, as the browser runs it, with in-memory storage. */
-async function nodeClient(): Promise<{ client: SyncClient; vault: Vault }> {
-  const client = new SyncClient({ url: `${server.ws}/sync`, token: server.token, workspace: 'main', storage: new MemoryStorage() });
+async function nodeClient(name = 'Node'): Promise<{ client: SyncClient; vault: Vault }> {
+  const client = new SyncClient({
+    url: `${server.ws}/sync`,
+    token: server.token,
+    workspace: 'main',
+    storage: new MemoryStorage(),
+    author: () => ({ name, client: 'web', device: 'Node test' }),
+  });
   await client.start();
   client.connect();
   if ((await waitFor(() => client.status === 'online', 10_000)) === false) throw new Error(`node client did not connect: ${client.status}`);
@@ -341,6 +348,15 @@ try {
     fs.writeFileSync(fileAt('model/values.md'), swapped);
     const movedBack = await waitFor(() => JSON.stringify(keyOrder(doc).slice(1, 3)) === JSON.stringify([k2, k1]), 5000);
     check('M15', 'A key added from TypeScript is written last, and keys moved in the file on disk reach the TypeScript doc in that order', lastOnDisk !== false && movedBack !== false, `file ${JSON.stringify(keysOnDisk())}, ts ${JSON.stringify(keyOrder(doc))}`);
+
+    // The session's peer id names its author in the manifest, seen by another client.
+    {
+      const other = await nodeClient('Reader');
+      const seen = await waitFor(() => readPeers(other.client.manifest)[client.peer]?.name === 'Node', 5000);
+      const mine = (doc.oplogVersion().get(client.peer) ?? 0) > 0;
+      check('M16', 'Edits carry the session peer id, which the manifest names: another client sees who made them', seen !== false && mine, JSON.stringify(readPeers(other.client.manifest)));
+      await other.client.close();
+    }
 
     // The position plan in TypeScript equals the one in the Rust core, on random lists.
     const core = await import('../src/generated/nisaba-core/nisaba_core.js');
