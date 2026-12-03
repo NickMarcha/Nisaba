@@ -17,7 +17,7 @@ export interface DesktopState {
   server: DesktopServer | null;
   problem: { kind: 'missing' | 'failed'; message: string } | null;
   recent: { path: string; name: string; available: boolean }[];
-  upstream: { url: string; hasToken: boolean } | null;
+  upstream: { url: string; hasToken: boolean; token: string | null } | null;
   portable: boolean;
   version: string;
 }

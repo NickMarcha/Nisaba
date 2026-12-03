@@ -14,7 +14,9 @@
   let message = $state<string | null>(null);
   // svelte-ignore state_referenced_locally
   let upstreamUrl = $state(app?.upstream?.url ?? '');
-  let upstreamToken = $state('');
+  // svelte-ignore state_referenced_locally
+  let upstreamToken = $state(app?.upstream?.token ?? '');
+  let showToken = $state(false);
   let update = $state<UpdateInfo | null | undefined>(undefined);
   // svelte-ignore state_referenced_locally
   let recent = $state((app?.recent ?? []).filter((r) => r.path !== app?.vault));
@@ -28,6 +30,11 @@
   const SHOWN = 20;
   const mcpUrl = $derived(`${server.http}/mcp`);
   const claudeCommand = $derived(created ? `claude mcp add --transport http nisaba ${mcpUrl} --header "Authorization: Bearer ${created.token}"` : '');
+  // The remote server's web client, logged in with the saved token (see
+  // captureTokenFromLocation in settings.ts).
+  const browserUrl = $derived(
+    app?.upstream?.token ? `${app.upstream.url.replace(/^ws(s?):/, 'http$1:').replace(/\/+$/, '')}/#token=${encodeURIComponent(app.upstream.token)}` : null,
+  );
   const paused = $derived(status.vault?.paused_deletes ?? null);
   const errors = $derived(Object.entries(status.vault?.errors ?? {}));
 
@@ -211,11 +218,16 @@
           </label>
           <label>
             <span>Token</span>
-            <input type="password" bind:value={upstreamToken} placeholder={app.upstream?.hasToken ? 'Saved. Type to replace it.' : 'The server’s NISABA_TOKEN'} autocomplete="off" />
+            <span class="field">
+              <input type={showToken ? 'text' : 'password'} bind:value={upstreamToken} placeholder="The server’s NISABA_TOKEN" autocomplete="off" spellcheck="false" data-testid="upstream-token" />
+              <button type="button" onclick={() => (showToken = !showToken)} data-testid="show-upstream-token">{showToken ? 'Hide' : 'Show'}</button>
+              <button type="button" onclick={() => copy('upstream-token', upstreamToken)} disabled={!upstreamToken}>{copied === 'upstream-token' ? 'Copied' : 'Copy'}</button>
+            </span>
           </label>
           <div class="row">
             <button type="submit" disabled={busy}>Save and connect</button>
             {#if app.upstream}<button type="button" onclick={stopSync} disabled={busy}>Stop syncing</button>{/if}
+            {#if browserUrl}<a href={browserUrl} target="_blank" rel="noreferrer" data-testid="open-upstream">Open in browser</a>{/if}
           </div>
         </form>
         <p class="sub">
@@ -482,6 +494,21 @@
     background: #161616;
     border: 1px solid #2a2a2a;
     border-radius: 6px;
+  }
+
+  .field {
+    display: flex;
+    gap: 8px;
+  }
+
+  .field input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .row a {
+    color: #a1a1aa;
+    font-size: 13px;
   }
 
   .copyable {

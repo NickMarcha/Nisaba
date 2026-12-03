@@ -73,12 +73,13 @@ pub struct RecentView {
     pub available: bool,
 }
 
-/// The remote server, without its token.
+/// The remote server and its token, which Settings can show.
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct UpstreamView {
     pub url: String,
     pub has_token: bool,
+    pub token: Option<String>,
 }
 
 #[derive(Serialize, Debug)]
@@ -141,6 +142,7 @@ impl Desktop {
             .map(|u| UpstreamView {
                 url: u.url,
                 has_token: u.token.is_some(),
+                token: u.token,
             });
         View {
             vault: inner.vault.clone(),
